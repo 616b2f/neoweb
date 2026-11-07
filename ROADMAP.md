@@ -264,11 +264,13 @@ A foundational design principle for Neoweb to maintain minimalism and maximum ha
 - [x] **Luakit Compatibility Modules**:
   - Provide drop-in compatible Lua modules for `window.lua`, `webview.lua`, `lousy.*`, `modes.lua`, `binds.lua`, `completion.lua`, `bookmarks.lua`, `history.lua`.
   - Support loading `$XDG_CONFIG_HOME/neoweb/userconf.lua` or `rc.lua`.
-- [ ] **Full Servo WGPU Pipeline Activation**:
+- [x] **Full Servo WGPU Pipeline Activation**:
   - Activate `ServoEngine` as default rendering pipeline for full HTML5, CSS3, web fonts, images, and JS execution.
+  - Offscreen WGPU pipeline with custom Iced shader (`src/ui/servo_shader.rs`) and dynamic viewport texture sampling.
+- [ ] **Custom User Styles & Scripts**: Inject user CSS (`user.css`) and GreaseMonkey-compatible scripts (`user.js`) via Servo's `UserContentManager`.
 - [ ] **Adblocking**: Basic URL blocking / easy-list pattern matching via network interceptor.
-- [ ] **Custom User Styles & Scripts**: Inject user CSS and GreaseMonkey-compatible scripts.
 - [ ] **Theming**: Allow customizing colors, fonts, and widget layout through Lua tables.
+- [ ] **W3C WebDriver E2E Automation**: Headless browser automation and regression test runner via `servo::execute_webdriver_command`.
 
 ---
 
@@ -301,41 +303,231 @@ A foundational design principle for Neoweb to maintain minimalism and maximum ha
 
 ---
 
-## 7. Performance Architecture, Multiprocess Model & Engine Tuning
+## 7. Servo Embedder Architecture, GPU Pipeline & Performance Design
 
-### 7.1. Separation of Concerns & High-Cohesion Boundaries
-- **GUI Host Shell**: Responsible only for native Wayland windowing, platform event dispatching, menus, URL navigation chrome, and modal input handling via Iced.
-- **Embedder Layer / Host State**: Glue layer implementing Servo's embedder interface (`components/servo`, `servo-embedder-traits`, `servo-constellation-traits`). Mediates communication between the GUI shell and engine without leaking internal DOM/JS types into the host shell.
-- **Engine Core**: Servo's internal constellation, layout engine (Stylo/Taffy), pipeline rendering, and SpiderMonkey (`mozjs`) scripting runtime.
-- **High-Cohesion Co-location**: Co-locate types, adapters, and handlers with shared lifecycles in the same module directory rather than scattering them across arbitrary utility folders.
+### 7.1. Executive Summary & Four-Tier Architecture
+Neoweb decouples browser operations into four distinct architectural tiers:
+1. **Lua Scripting Runtime & State Machine** (Luakit parity via LuaJIT 2.1; zero redundant Rust UI state).
+2. **GUI Host Shell** (Wayland-native windowing, modal input routing, and Elm-inspired declarative UI via Iced).
+3. **Embedder Backend & Glue Layer** (`ServoEngine`, `surfman` OpenGL/EGL context management, `NavigationEntry` linear session history, and WebDriver W3C command dispatching).
+4. **Servo Engine Core Pipeline** (Servo 0.7.0 constellation coordinator, Stylo/Taffy layout threads, SpiderMonkey `mozjs` JS runtime, and isolated content processes).
 
-### 7.2. Process Architecture & Concurrency Model
-- **Multiprocess Architecture**:
-  - By default, single-process execution causes the UI event loop, SpiderMonkey JavaScript execution, DOM tree mutations, and layout passes to compete for CPU time on the same thread pool.
-  - Implement multiprocess separation using Servo’s IPC mechanism (`ipc-channel` and content process tokens). Keep the browser chrome/UI isolated from untrusted web content processes.
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                        1. Scripting Layer (Lua)                        │
+│   lua/init.lua • lib/modes.lua • lib/binds.lua • lib/ui/*.lua          │
+│   (Zero redundant Rust state; declarative AST for tabs, prompt, status)│
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │ mlua FFI / MPSC Channels
+┌───────────────────────────────────▼────────────────────────────────────┐
+│                    2. GUI Host Shell (Rust / Iced)                     │
+│   - Wayland Windowing (winit / raw-window-handle)                      │
+│   - Modal Input Precedence (Neovim key notation: <CR>, <BS>, <Esc>)    │
+│   - Viewport Texture Renderer (iced::widget::shader / WGPU surface)    │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │ WebEngine Trait / Embedder APIs
+┌───────────────────────────────────▼────────────────────────────────────┐
+│                 3. Embedder Glue Layer (src/engine/servo/)              │
+│   - ServoHost & EventLoopWaker integration                             │
+│   - surfman OpenGL / EGL context manager & WebRender bridge            │
+│   - Chromium-style NavigationEntry linear session history              │
+│   - WebDriver W3C Command Dispatcher                                   │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │ IPC Channel / Constellation Msg
+┌───────────────────────────────────▼────────────────────────────────────┐
+│                     4. Servo Engine Core Pipeline                      │
+│   - Constellation Coordinator                                          │
+│   - Stylo / Taffy Layout Threads (layout_threads: 3)                   │
+│   - SpiderMonkey JavaScript Runtime (mozjs / js_jit enabled)           │
+│   - Isolated Content Processes (multiprocess IPC tokens)               │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+### 7.2. Host Windowing & `raw-window-handle` Integration
+Neoweb targets **Wayland compositors exclusively** (Sway, Hyprland, GNOME Wayland, KDE Plasma Wayland, River). X11 is strictly out of scope.
+
+Servo's rendering backend (`surfman`) requires raw display and window handles to create hardware-accelerated EGL contexts on Wayland. Neoweb implements the embedder window abstraction by querying `raw-window-handle` version 0.6 from Iced's window:
+
+```rust
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle, WindowHandle,
+};
+use std::ptr::NonNull;
+
+pub struct WaylandHostWindow {
+    display_ptr: NonNull<std::ffi::c_void>,
+    surface_ptr: NonNull<std::ffi::c_void>,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+}
+
+impl HasDisplayHandle for WaylandHostWindow {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        let handle = WaylandDisplayHandle::new(self.display_ptr);
+        unsafe { Ok(DisplayHandle::borrow_raw(RawDisplayHandle::Wayland(handle))) }
+    }
+}
+
+impl HasWindowHandle for WaylandHostWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let handle = WaylandWindowHandle::new(self.surface_ptr);
+        unsafe { Ok(WindowHandle::borrow_raw(RawWindowHandle::Wayland(handle))) }
+    }
+}
+```
+
+### 7.3. Embedder Event Loop & Constellation Abstraction
+Single-process execution without proper wakers causes either CPU pegging or event loop starvation. The embedder must implement `servo::EventLoopWaker` to wake Iced's event loop whenever Servo's internal threads (constellation, script, layout, networking) produce messages:
+
+```rust
+use servo::{EventLoopWaker, Servo, ServoBuilder};
+use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone)]
+pub enum EmbedderWakeEvent {
+    ConstellationMessage,
+    NewFrameReady,
+    NeedsPaint,
+}
+
+pub struct IcedEventLoopWaker {
+    sender: UnboundedSender<EmbedderWakeEvent>,
+}
+
+impl IcedEventLoopWaker {
+    pub fn new(sender: UnboundedSender<EmbedderWakeEvent>) -> Self {
+        Self { sender }
+    }
+}
+
+impl EventLoopWaker for IcedEventLoopWaker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(Self {
+            sender: self.sender.clone(),
+        })
+    }
+
+    fn wake(&self) {
+        let _ = self.sender.send(EmbedderWakeEvent::ConstellationMessage);
+    }
+}
+```
+
+Servo's event loop is pumped non-blockingly inside the engine's `poll_events()` method, triggered reactively by waker events or UI frame ticks:
+
+```rust
+impl ServoHost {
+    pub fn spin_event_loop(&self) {
+        self.servo.spin_event_loop();
+    }
+}
+```
+
+### 7.4. GPU Acceleration & WebRender Presentation Pipeline
+- **Hardware Acceleration by Default**:
+  - Servo uses WebRender for GPU-accelerated rendering over OpenGL/EGL (managed via `surfman` and `glow`/`gleam`).
+  - `surfman::Connection` connects to the Wayland display server (`wl_display`).
+  - A hardware `Adapter` is selected (checking `gl.get_string(gl::RENDERER)` to ensure it is not `llvmpipe` unless software fallback is explicitly requested).
+  - EGL context is created with generic offscreen surface support for zero-copy presentation into WGPU textures.
+
+```rust
+use servo::{DeviceIntPoint, DeviceIntRect, RenderingContext, SoftwareRenderingContext};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct GpuPipelineManager {
+    is_hardware_accelerated: bool,
+    gl_renderer: String,
+    gl_version: String,
+}
+
+impl GpuPipelineManager {
+    pub fn verify_hardware_driver(renderer: &str) -> bool {
+        let is_software = renderer.contains("llvmpipe")
+            || renderer.contains("software")
+            || renderer.contains("softpipe");
+        !is_software
+    }
+}
+```
+
+- **Offscreen Rendering & Texture Sharing**:
+  - Servo renders pages into an offscreen surfman/OpenGL surface managed by WebRender.
+  - When `WebViewDelegate::notify_new_frame_ready` signals a paint event, pixels are captured into a shared buffer (`RenderFrame`) and uploaded directly to an `iced::widget::image::Handle` or WGPU texture primitive, maintaining 60fps/120fps smooth scrolling.
+
+### 7.5. Process Architecture: Single vs. Multiprocess Isolation
+| Aspect | Single-Process Mode | Multiprocess Mode |
+| :--- | :--- | :--- |
+| **Execution** | UI, SpiderMonkey, DOM, Layout in same OS process | UI in host process, Web content in isolated worker process |
+| **Stability** | A web page crash or JS hang can freeze the browser UI | Content process crash isolated; UI remains responsive |
+| **Security** | Untrusted JS executes inside host process memory space | Content processes run inside strict sandboxes |
+| **Memory Overhead** | Low (single allocator, shared heap) | Medium (per-process SpiderMonkey heap & IPC buffers) |
+| **Target Use** | Fast local testing, unit tests, low-memory embedded devices | Production daily driving with untrusted web navigation |
+
+Servo supports multiprocess isolation through content process tokens. When `Opts.multiprocess = true`:
+1. The host process spawns a child worker binary (`neoweb --content-process <TOKEN>`).
+2. The child connects back to the host via `ipc-channel` (`servo::run_content_process(token)`).
+3. DOM parsing, SpiderMonkey execution, and Stylo styling run isolated in the child process.
+
+```rust
+pub fn handle_process_launch_args(args: &[String]) -> bool {
+    if args.len() >= 3 && args[1] == "--content-process" {
+        let token = args[2].clone();
+        tracing::info!("Starting Servo isolated content process with token: {}", token);
+        servo::run_content_process(token);
+        return true;
+    }
+    false
+}
+```
+
 - **Thread Management**:
   - Configure layout threads (`layout_threads`, default 3) to match hardware concurrency without causing thread starvation.
   - Integrate an asynchronous runtime (`tokio`) cleanly with the window event loop; never block UI threads waiting on engine events or network responses.
   - Utilize background hang monitoring (`servo-background-hang-monitor`) to detect hung content pipelines.
 
-### 7.3. GPU Acceleration & Rendering Pipeline
-- **Hardware Acceleration by Default**:
-  - Servo uses WebRender for GPU-accelerated rendering over OpenGL/EGL (managed via `surfman` and `glow`/`gleam`).
-  - Ensure the host windowing layer provides a valid native display and window handle (`raw-window-handle`) to `surfman` to establish hardware-accelerated OpenGL / EGL contexts.
-  - Keep offscreen rendering contexts and swapchains synchronized with window resizes and device pixel ratio changes.
-  - Verify that the active GL renderer is a hardware GPU driver (e.g., checking `gl.get_string(gl::RENDERER)`) and maintain a clean fallback path for software rasterization (`LIBGL_ALWAYS_SOFTWARE=1`) when running in headless or VM environments.
+### 7.6. Cargo Build Profiles & Runtime Allocator Tuning
+Debug builds (`opt-level = 0`) are 10x–50x slower due to unoptimized SpiderMonkey bytecode interpretation, lack of function inlining, bounds checking, and unoptimized layout math. A debug binary can exceed 2GB. Neoweb implements a three-tier profile model:
 
-### 7.4. Build Profiles & Performance Tuning
-- **Compilation Profiles**:
-  - Debug builds (`opt-level = 0`) are 10x–50x slower due to unoptimized SpiderMonkey bytecode interpretation, lack of function inlining, bounds checking, and unoptimized layout math. A debug binary can exceed 2GB.
-  - For active development, configure a hybrid profile (`profile.medium` / `profile.dev`: `opt-level = 2`, `incremental = true`, `debug = "line-tables-only"`) to achieve usable interactive framerates with reasonable build times.
-  - For production and benchmarking, always compile with `release` or `production` profiles (`opt-level = 3`, LTO, stripped debuginfo).
-- **Allocator**:
-  - Use `tikv-jemallocator` as the global allocator to avoid heap fragmentation and performance degradation in high-frequency DOM/script allocations.
+```toml
+# 1. Dev Profile: Fast compile time with basic optimizations for usable interactive development
+[profile.dev]
+opt-level = 1
+
+# 2. Medium Profile: Hybrid balance for daily testing with responsive layout & JS framerates
+[profile.medium]
+inherits = "dev"
+opt-level = 2
+debug = "line-tables-only"
+incremental = true
+
+# 3. Release Profile: Production speed with thin LTO and stripped debug symbols
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+```
+
+- **Global Allocator (`tikv-jemallocator`)**:
+  - High-frequency DOM tree manipulations, microtask queues, and SpiderMonkey GC cycles lead to heap fragmentation with system `glibc` malloc. Neoweb standardizes on `tikv-jemallocator`:
+
+```rust
+#[cfg(not(target_env = "msvc"))]
+use tikv_jemallocator::Jemalloc;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
+```
+
 - **JIT Configuration**:
   - Ensure `js_jit` is enabled for SpiderMonkey unless targeting restricted environments.
 
-### 7.5. Web Platform Compatibility & JS Runtime Handling
+### 7.7. Web Platform Compatibility & JS Runtime Handling
 - **Modern Web APIs & Experimental Features**:
   - Modern web apps (e.g., GitHub, SPA frameworks) make heavy use of newer standards (`IntersectionObserver`, `adoptedStyleSheets`, web components).
   - Enable experimental web platform features where needed (`--enable-experimental-web-platform-features` / appropriate engine preferences).
@@ -343,6 +535,9 @@ A foundational design principle for Neoweb to maintain minimalism and maximum ha
 - **Exception & Log Dampening**:
   - Uncaught JavaScript errors in complex SPAs can flood the console. In development builds, ensure backtrace generation for JS errors is throttled or gated behind explicit log levels (`RUST_LOG`) so it does not degrade browser responsiveness.
 
-### 7.6. Automated Testing: Servo Test Harness & W3C WebDriver Architecture
-- Execute all test suites and UI layers directly against `ServoEngine`.
-- Integrate W3C WebDriver API listener (`webdriver` + `servo::execute_webdriver_command`) for automated end-to-end regression testing, element inspection, and script execution.
+### 7.8. Automated Testing: Servo Headless & W3C WebDriver Architecture
+Neoweb completely eliminates mock engines in favor of full end-to-end verification directly against `ServoEngine`:
+1. **Unit & Integration Suite**: All 68+ test suites run directly against the Servo offscreen pipeline (evaluating live JavaScript, DOM rendering, history entries, and modal commands).
+2. **W3C WebDriver Architecture**:
+   - Spawns background WebDriver HTTP server (`127.0.0.1:7000`) using the `webdriver` crate.
+   - Forwards commands to `Servo::execute_webdriver_command(command)` for automated element inspection, click simulation, screenshot capture, and navigation assertions.
