@@ -270,7 +270,7 @@ A foundational design principle for Neoweb to maintain minimalism and maximum ha
 - [ ] **Custom User Styles & Scripts**: Inject user CSS (`user.css`) and GreaseMonkey-compatible scripts (`user.js`) via Servo's `UserContentManager`.
 - [ ] **Adblocking**: Basic URL blocking / easy-list pattern matching via network interceptor.
 - [ ] **Theming**: Allow customizing colors, fonts, and widget layout through Lua tables.
-- [ ] **W3C WebDriver E2E Automation**: Headless browser automation and regression test runner via `servo::execute_webdriver_command`.
+- [x] **W3C WebDriver E2E Automation**: Headless browser automation and regression test runner via W3C HTTP and BiDi WebSocket server with full cookie management.
 
 ---
 

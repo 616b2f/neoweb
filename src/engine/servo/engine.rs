@@ -81,6 +81,7 @@ pub struct ServoEngine {
     zoom: f32,
     history: Vec<NavigationEntry>,
     current_index: usize,
+    is_traversing_history: bool,
     width: u32,
     height: u32,
     frame: Option<RenderFrame>,
@@ -115,6 +116,7 @@ impl ServoEngine {
             zoom: 1.0,
             history: Vec::new(),
             current_index: 0,
+            is_traversing_history: false,
             width: 1280,
             height: 784,
             frame: None,
@@ -193,6 +195,21 @@ impl ServoEngine {
         } else {
             trimmed.to_string()
         }
+    }
+
+    /// Returns the session history entries.
+    pub fn history(&self) -> &[NavigationEntry] {
+        &self.history
+    }
+
+    /// Returns the active session history index.
+    pub fn current_index(&self) -> usize {
+        self.current_index
+    }
+
+    /// Returns whether the engine is currently traversing session history.
+    pub fn is_traversing_history(&self) -> bool {
+        self.is_traversing_history
     }
 
     /// Renders an SVG markup string into raw RGBA bytes at the specified dimensions
@@ -902,6 +919,7 @@ impl WebEngine for ServoEngine {
     }
 
     fn load_url(&mut self, url: &str) {
+        self.is_traversing_history = false;
         let normalized = Self::normalize_url(url);
         self.uri = normalized.clone();
         self.status = LoadStatus::Provisional;
@@ -1097,6 +1115,7 @@ impl WebEngine for ServoEngine {
 
     fn go_back(&mut self) {
         if self.can_go_back() {
+            self.is_traversing_history = true;
             self.current_index -= 1;
             let entry = self.history[self.current_index].clone();
             // Immediate cached title display for zero-latency feedback (Rule 6)
@@ -1114,6 +1133,7 @@ impl WebEngine for ServoEngine {
             }
 
             if self.uri.starts_with("about:") {
+                self.is_traversing_history = false;
                 self.is_about_page = true;
                 if let Some(wv) = &self.webview {
                     wv.hide();
@@ -1134,6 +1154,7 @@ impl WebEngine for ServoEngine {
 
     fn go_forward(&mut self) {
         if self.can_go_forward() {
+            self.is_traversing_history = true;
             self.current_index += 1;
             let entry = self.history[self.current_index].clone();
             // Immediate cached title display for zero-latency feedback (Rule 6)
@@ -1151,6 +1172,7 @@ impl WebEngine for ServoEngine {
             }
 
             if self.uri.starts_with("about:") {
+                self.is_traversing_history = false;
                 self.is_about_page = true;
                 if let Some(wv) = &self.webview {
                     wv.hide();
@@ -1909,11 +1931,41 @@ impl WebEngine for ServoEngine {
             if let Some(url) = state.pending_url.take() {
                 let is_spurious_blank = url == "about:blank" && !self.is_about_page;
                 if !is_spurious_blank {
-                    self.uri = url.clone();
-                    if let Some(entry) = self.history.get_mut(self.current_index) {
-                        entry.uri = url.clone();
+                    if self.is_traversing_history {
+                        if self
+                            .history
+                            .get(self.current_index)
+                            .map(|e| e.uri == url || e.uri.trim_end_matches('/') == url.trim_end_matches('/'))
+                            .unwrap_or(false)
+                        {
+                            self.is_traversing_history = false;
+                        }
+                        self.uri = url.clone();
+                        self.events.push(EngineEvent::UriChanged(url));
+                    } else {
+                        if self.history.is_empty() {
+                            self.history.push(NavigationEntry {
+                                uri: url.clone(),
+                                title: self.title.clone(),
+                                favicon: self.favicon.clone(),
+                            });
+                            self.current_index = 0;
+                        } else if self.history[self.current_index].uri != url
+                            && self.history[self.current_index].uri.trim_end_matches('/') != url.trim_end_matches('/')
+                        {
+                            self.history.truncate(self.current_index + 1);
+                            self.history.push(NavigationEntry {
+                                uri: url.clone(),
+                                title: self.title.clone(),
+                                favicon: self.favicon.clone(),
+                            });
+                            self.current_index = self.history.len() - 1;
+                        } else if let Some(entry) = self.history.get_mut(self.current_index) {
+                            entry.uri = url.clone();
+                        }
+                        self.uri = url.clone();
+                        self.events.push(EngineEvent::UriChanged(url));
                     }
-                    self.events.push(EngineEvent::UriChanged(url));
                 }
             }
 

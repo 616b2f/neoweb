@@ -12,6 +12,17 @@
       "color": null
     },
     {
+      "name": "compatibility",
+      "description": "Web standard compliance, experimental APIs, and polyfills",
+      "category": "quality",
+      "aliases": [
+        "standards",
+        "polyfills",
+        "interop"
+      ],
+      "color": null
+    },
+    {
       "name": "contrast",
       "description": "Visual contrast, theme adaptations, and visibility improvements",
       "category": "quality",
@@ -20,6 +31,17 @@
         "visibility"
       ],
       "color": "#f59e0b"
+    },
+    {
+      "name": "docs",
+      "description": "Documentation, project assets, screenshots, and user guides",
+      "category": "quality",
+      "aliases": [
+        "documentation",
+        "screenshots",
+        "readme"
+      ],
+      "color": null
     },
     {
       "name": "engine",
@@ -32,6 +54,17 @@
       "color": "#8b5cf6"
     },
     {
+      "name": "extension",
+      "description": "User scripts, custom stylesheets, and extension mechanisms",
+      "category": "component",
+      "aliases": [
+        "userscripts",
+        "usercss",
+        "plugins"
+      ],
+      "color": null
+    },
+    {
       "name": "favicon",
       "description": "Favicon parsing, caching, rasterization, and presentation",
       "category": "component",
@@ -42,6 +75,17 @@
       "color": "#10b981"
     },
     {
+      "name": "formfiller",
+      "description": "Form field detection, credential storage, and profile autofill",
+      "category": "component",
+      "aliases": [
+        "autofill",
+        "passwords",
+        "credentials"
+      ],
+      "color": null
+    },
+    {
       "name": "history",
       "description": "Session history, NavigationEntry stack, and back/forward navigation",
       "category": "component",
@@ -49,6 +93,50 @@
         "back",
         "forward",
         "session-history"
+      ],
+      "color": null
+    },
+    {
+      "name": "performance",
+      "description": "Resource utilization, thread scheduling, and log dampening",
+      "category": "quality",
+      "aliases": [
+        "speed",
+        "overhead",
+        "optimization"
+      ],
+      "color": null
+    },
+    {
+      "name": "security",
+      "description": "Adblocking, privacy protections, and network access restrictions",
+      "category": "quality",
+      "aliases": [
+        "adblock",
+        "privacy",
+        "filter"
+      ],
+      "color": null
+    },
+    {
+      "name": "testing",
+      "description": "Integration testing, E2E regression suites, and CI workflows",
+      "category": "quality",
+      "aliases": [
+        "tests",
+        "e2e",
+        "ci"
+      ],
+      "color": null
+    },
+    {
+      "name": "theming",
+      "description": "Color schemes, typography, and styling customizations",
+      "category": "quality",
+      "aliases": [
+        "theme",
+        "colors",
+        "styles"
       ],
       "color": null
     },

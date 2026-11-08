@@ -83,6 +83,143 @@ fn test_servo_engine_history_navigation_instant_title() {
 }
 
 #[test]
+fn test_servo_engine_in_page_and_spa_history_recording_and_traversal() {
+    let mut engine = ServoEngine::new("https://github.com/rust-lang/rust");
+    let _ = engine.poll_events();
+
+    assert_eq!(engine.history().len(), 1);
+    assert_eq!(engine.current_index(), 0);
+    assert!(!engine.can_go_back());
+    assert!(!engine.can_go_forward());
+
+    // 1. First in-page / SPA navigation: history stack grows and current_index advances
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_url = Some("https://github.com/rust-lang/rust/tree/master/src".to_string());
+        st.pending_title = Some("rust/src at master · rust-lang/rust".to_string());
+    }
+    let _ = engine.poll_events();
+
+    assert_eq!(engine.history().len(), 2);
+    assert_eq!(engine.current_index(), 1);
+    assert_eq!(
+        engine.uri(),
+        "https://github.com/rust-lang/rust/tree/master/src"
+    );
+    assert_eq!(engine.title(), "rust/src at master · rust-lang/rust");
+    assert!(engine.can_go_back());
+    assert!(!engine.can_go_forward());
+
+    // 2. Second in-page / SPA navigation: history stack grows to 3
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_url =
+            Some("https://github.com/rust-lang/rust/blob/master/src/main.rs".to_string());
+        st.pending_title = Some("rust/src/main.rs at master · rust-lang/rust".to_string());
+    }
+    let _ = engine.poll_events();
+
+    assert_eq!(engine.history().len(), 3);
+    assert_eq!(engine.current_index(), 2);
+    assert_eq!(
+        engine.uri(),
+        "https://github.com/rust-lang/rust/blob/master/src/main.rs"
+    );
+    assert_eq!(engine.title(), "rust/src/main.rs at master · rust-lang/rust");
+    assert!(engine.can_go_back());
+    assert!(!engine.can_go_forward());
+
+    // 3. Backward traversal with <C-o> (go_back): decrements current_index and restores cached title
+    engine.go_back();
+    assert_eq!(engine.current_index(), 1);
+    assert_eq!(
+        engine.uri(),
+        "https://github.com/rust-lang/rust/tree/master/src"
+    );
+    assert_eq!(engine.title(), "rust/src at master · rust-lang/rust");
+    assert!(engine.is_traversing_history());
+    assert!(engine.can_go_back());
+    assert!(engine.can_go_forward());
+
+    // Simulate constellation confirming back navigation
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_url = Some("https://github.com/rust-lang/rust/tree/master/src".to_string());
+    }
+    let _ = engine.poll_events();
+    assert!(!engine.is_traversing_history());
+    assert_eq!(engine.history().len(), 3);
+    assert_eq!(engine.current_index(), 1);
+
+    // 4. Backward traversal again with <C-o> to root
+    engine.go_back();
+    assert_eq!(engine.current_index(), 0);
+    assert_eq!(engine.uri(), "https://github.com/rust-lang/rust");
+    assert!(!engine.can_go_back());
+    assert!(engine.can_go_forward());
+
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_url = Some("https://github.com/rust-lang/rust".to_string());
+    }
+    let _ = engine.poll_events();
+    assert!(!engine.is_traversing_history());
+    assert_eq!(engine.history().len(), 3);
+    assert_eq!(engine.current_index(), 0);
+
+    // 5. Forward traversal with <C-i> (go_forward): advances back forward
+    engine.go_forward();
+    assert_eq!(engine.current_index(), 1);
+    assert_eq!(
+        engine.uri(),
+        "https://github.com/rust-lang/rust/tree/master/src"
+    );
+    assert_eq!(engine.title(), "rust/src at master · rust-lang/rust");
+    assert!(engine.is_traversing_history());
+    assert!(engine.can_go_back());
+    assert!(engine.can_go_forward());
+
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_url = Some("https://github.com/rust-lang/rust/tree/master/src".to_string());
+    }
+    let _ = engine.poll_events();
+    assert!(!engine.is_traversing_history());
+
+    // 6. Pruning forward history when a new navigation occurs after go_back
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_url = Some("https://github.com/rust-lang/rust/issues".to_string());
+        st.pending_title = Some("Issues · rust-lang/rust".to_string());
+    }
+    let _ = engine.poll_events();
+
+    assert_eq!(engine.history().len(), 3); // index 0 (root), 1 (src), 2 (issues) - old index 2 (main.rs) was pruned
+    assert_eq!(engine.current_index(), 2);
+    assert_eq!(engine.history()[0].uri, "https://github.com/rust-lang/rust");
+    assert_eq!(
+        engine.history()[1].uri,
+        "https://github.com/rust-lang/rust/tree/master/src"
+    );
+    assert_eq!(
+        engine.history()[2].uri,
+        "https://github.com/rust-lang/rust/issues"
+    );
+    assert_eq!(engine.title(), "Issues · rust-lang/rust");
+    assert!(!engine.can_go_forward());
+    assert!(engine.can_go_back());
+
+    // 7. Duplicate URL event does not create redundant history entries
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_url = Some("https://github.com/rust-lang/rust/issues".to_string());
+    }
+    let _ = engine.poll_events();
+    assert_eq!(engine.history().len(), 3);
+    assert_eq!(engine.current_index(), 2);
+}
+
+#[test]
 fn test_servo_engine_resize_and_render_frame() {
     let mut engine = ServoEngine::new("about:neoweb");
     assert_eq!(engine.viewport_size(), (1280, 784));
