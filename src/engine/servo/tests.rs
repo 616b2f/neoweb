@@ -864,3 +864,100 @@ fn test_servo_favicon_dom_extraction_and_resolution() {
     drop(engine);
     shutdown_servo();
 }
+
+#[test]
+fn test_webdriver_cookie_management_and_headless_e2e() {
+    use super::webdriver::WebDriverTestHarness;
+    use serde_json::json;
+
+    // 1. Start headless Neoweb harness on an ephemeral port
+    let mut harness = WebDriverTestHarness::start(0).expect("WebDriverTestHarness should start");
+    let session_resp = harness.post("/session", json!({ "capabilities": {} }));
+    let session_id = session_resp["value"]["sessionId"]
+        .as_str()
+        .expect("sessionId must be string")
+        .to_string();
+
+    // 2. Initial cookies should be empty
+    let init_cookies = harness.get(&format!("/session/{session_id}/cookie"));
+    let cookies_arr = init_cookies["value"].as_array().expect("Array expected");
+    assert!(cookies_arr.is_empty(), "Initial cookies should be empty");
+
+    // 3. Add cookies via HTTP (POST /session/{id}/cookie)
+    let add_resp1 = harness.post(
+        &format!("/session/{session_id}/cookie"),
+        json!({
+            "cookie": {
+                "name": "theme",
+                "value": "tokyonight"
+            }
+        }),
+    );
+    assert!(add_resp1["value"].is_null());
+
+    let add_resp2 = harness.post(
+        &format!("/session/{session_id}/cookie"),
+        json!({
+            "cookie": {
+                "name": "auth_token",
+                "value": "xyz789"
+            }
+        }),
+    );
+    assert!(add_resp2["value"].is_null());
+
+    // 4. Verify cookies retrieved via GET /session/{id}/cookie
+    let list_cookies = harness.get(&format!("/session/{session_id}/cookie"));
+    let cookies = list_cookies["value"].as_array().expect("Array expected");
+    assert_eq!(cookies.len(), 2);
+    let names: Vec<&str> = cookies
+        .iter()
+        .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert!(names.contains(&"theme"));
+    assert!(names.contains(&"auth_token"));
+
+    // 5. Delete single cookie via DELETE /session/{id}/cookie/theme
+    let del_one = harness.delete(&format!("/session/{session_id}/cookie/theme"));
+    assert!(del_one["value"].is_null());
+
+    let list_after_del = harness.get(&format!("/session/{session_id}/cookie"));
+    let remaining = list_after_del["value"].as_array().expect("Array expected");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["name"], json!("auth_token"));
+
+    // 6. Delete all cookies via DELETE /session/{id}/cookie
+    let del_all = harness.delete(&format!("/session/{session_id}/cookie"));
+    assert!(del_all["value"].is_null());
+
+    let list_empty = harness.get(&format!("/session/{session_id}/cookie"));
+    let empty_arr = list_empty["value"].as_array().expect("Array expected");
+    assert!(empty_arr.is_empty());
+
+    // 7. Verify WebDriver BiDi cookie operations (storage.setCookie / storage.getCookies)
+    let mut bidi = harness
+        .connect_bidi()
+        .expect("WebSocket BiDi handshake should succeed");
+
+    let bidi_set = bidi.send_command(
+        "storage.setCookie",
+        json!({
+            "cookie": {
+                "name": "bidi_token",
+                "value": "secret99"
+            }
+        }),
+    );
+    assert_eq!(bidi_set["type"], json!("success"));
+
+    let bidi_get = bidi.send_command("storage.getCookies", json!({}));
+    assert_eq!(bidi_get["type"], json!("success"));
+    let bidi_cookies = bidi_get["result"]["cookies"]
+        .as_array()
+        .expect("Cookies array expected");
+    assert!(bidi_cookies
+        .iter()
+        .any(|c| c["name"] == "bidi_token" && c["value"] == "secret99"));
+
+    harness.shutdown();
+}

@@ -143,6 +143,35 @@ pub enum WebDriverAppRequest {
     PerformActions {
         actions: Vec<Value>,
     },
+    GetCookies,
+    AddCookie {
+        name: String,
+        value: String,
+        path: Option<String>,
+        domain: Option<String>,
+        secure: Option<bool>,
+        http_only: Option<bool>,
+        expiry: Option<u64>,
+    },
+    DeleteCookie(String),
+    DeleteCookies,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDriverCookie {
+    pub name: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<u64>,
 }
 
 pub type WebDriverReplyTx = tokio::sync::oneshot::Sender<Result<Value, WebDriverErrorResponse>>;
@@ -1229,6 +1258,43 @@ where
             let title = dispatcher(WebDriverAppRequest::GetTitle)?;
             Ok(json!({ "url": url, "title": title }))
         }
+        "storage.getCookies" => {
+            let cookies = dispatcher(WebDriverAppRequest::GetCookies)?;
+            Ok(json!({ "cookies": cookies }))
+        }
+        "storage.setCookie" => {
+            let cookie_val = params.get("cookie").unwrap_or(params);
+            let name = cookie_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let value = cookie_val
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let domain = cookie_val
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let path = cookie_val
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let secure = cookie_val.get("secure").and_then(|v| v.as_bool());
+            let http_only = cookie_val.get("httpOnly").and_then(|v| v.as_bool());
+            let expiry = cookie_val.get("expiry").and_then(|v| v.as_u64());
+            dispatcher(WebDriverAppRequest::AddCookie {
+                name,
+                value,
+                domain,
+                path,
+                secure,
+                http_only,
+                expiry,
+            })
+        }
         _ => Err(WebDriverErrorResponse::unknown_command(format!(
             "Unknown WebDriver BiDi method: {method}"
         ))),
@@ -1473,6 +1539,49 @@ where
         }
         ("GET", ["element", element_id, "text"]) => {
             dispatcher(WebDriverAppRequest::ElementText((*element_id).to_string()))
+        }
+        ("GET", ["cookie"]) => dispatcher(WebDriverAppRequest::GetCookies),
+        ("POST", ["cookie"]) => {
+            let parsed: Value = serde_json::from_str(body)
+                .map_err(|e| WebDriverErrorResponse::invalid_argument(e.to_string()))?;
+            let cookie_obj = parsed.get("cookie").unwrap_or(&parsed);
+            let name = cookie_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                return Err(WebDriverErrorResponse::invalid_argument("Missing cookie 'name'"));
+            }
+            let value = cookie_obj
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let path = cookie_obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let domain = cookie_obj
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let secure = cookie_obj.get("secure").and_then(|v| v.as_bool());
+            let http_only = cookie_obj.get("httpOnly").and_then(|v| v.as_bool());
+            let expiry = cookie_obj.get("expiry").and_then(|v| v.as_u64());
+            dispatcher(WebDriverAppRequest::AddCookie {
+                name,
+                value,
+                path,
+                domain,
+                secure,
+                http_only,
+                expiry,
+            })
+        }
+        ("DELETE", ["cookie"]) => dispatcher(WebDriverAppRequest::DeleteCookies),
+        ("DELETE", ["cookie", name]) => {
+            dispatcher(WebDriverAppRequest::DeleteCookie((*name).to_string()))
         }
         ("POST", ["neoweb", "key"]) => {
             let parsed: Value = serde_json::from_str(body)

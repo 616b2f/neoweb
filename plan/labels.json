@@ -1,0 +1,66 @@
+{
+  "labels": [
+    {
+      "name": "bug",
+      "description": "Defects, regressions, or incorrect system behavior",
+      "category": "type",
+      "aliases": [
+        "defect",
+        "fix",
+        "issue"
+      ],
+      "color": null
+    },
+    {
+      "name": "contrast",
+      "description": "Visual contrast, theme adaptations, and visibility improvements",
+      "category": "quality",
+      "aliases": [
+        "accessibility",
+        "visibility"
+      ],
+      "color": "#f59e0b"
+    },
+    {
+      "name": "engine",
+      "description": "Servo engine embedding, pipelines, and web APIs",
+      "category": "domain",
+      "aliases": [
+        "servo",
+        "backend"
+      ],
+      "color": "#8b5cf6"
+    },
+    {
+      "name": "favicon",
+      "description": "Favicon parsing, caching, rasterization, and presentation",
+      "category": "component",
+      "aliases": [
+        "icons",
+        "icon"
+      ],
+      "color": "#10b981"
+    },
+    {
+      "name": "history",
+      "description": "Session history, NavigationEntry stack, and back/forward navigation",
+      "category": "component",
+      "aliases": [
+        "back",
+        "forward",
+        "session-history"
+      ],
+      "color": null
+    },
+    {
+      "name": "ui",
+      "description": "User interface, widget layout, styling, and rendering",
+      "category": "domain",
+      "aliases": [
+        "frontend",
+        "views"
+      ],
+      "color": "#3b82f6"
+    }
+  ]
+}

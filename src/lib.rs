@@ -74,6 +74,9 @@ pub struct CliArgs {
     /// Whether single-process mode is requested (`--single-process` or `NEOWEB_SINGLE_PROCESS=1`).
     /// By default, multiprocess content isolation is enabled.
     pub single_process: bool,
+    /// Whether headless mode is requested (`--headless`, `-H`, or `NEOWEB_HEADLESS=1`).
+    /// In headless mode, Neoweb boots without a Wayland window, driving WebEngine & WebDriver BiDi headlessly.
+    pub headless: bool,
 }
 
 impl CliArgs {
@@ -110,12 +113,16 @@ impl CliArgs {
         let env_single = std::env::var("NEOWEB_SINGLE_PROCESS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let env_headless = std::env::var("NEOWEB_HEADLESS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
         let mut parsed = Self {
             content_process_token: None,
             remote_debugging_port: env_port,
             initial_url: None,
             single_process: env_single,
+            headless: env_headless,
         };
 
         let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
@@ -195,10 +202,22 @@ impl CliArgs {
                 parsed.single_process = true;
                 idx += 1;
                 continue;
+            } else if arg == "--headless" || arg == "-H" {
+                parsed.headless = true;
+                idx += 1;
+                continue;
+            } else if let Some(val) = arg.strip_prefix("--headless=") {
+                parsed.headless = val == "1" || val.eq_ignore_ascii_case("true");
+                idx += 1;
+                continue;
             } else if !arg.starts_with('-') && parsed.initial_url.is_none() {
                 parsed.initial_url = Some(arg.clone());
             }
             idx += 1;
+        }
+
+        if parsed.headless && parsed.remote_debugging_port.is_none() {
+            parsed.remote_debugging_port = Some(engine::servo::DEFAULT_WEBDRIVER_PORT);
         }
 
         parsed
@@ -209,11 +228,21 @@ pub fn run() -> iced::Result {
     run_with_args(CliArgs::from_env())
 }
 
-pub fn run_with_args(args: CliArgs) -> iced::Result {
+pub fn run_with_args(mut args: CliArgs) -> iced::Result {
     init_logging();
 
     // Multiprocess content isolation is enabled by default unless --single-process is requested
     engine::servo::set_process_mode(!args.single_process);
+
+    let has_display =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    if args.headless || (!has_display && args.remote_debugging_port.is_some()) {
+        args.headless = true;
+        if args.remote_debugging_port.is_none() {
+            args.remote_debugging_port = Some(engine::servo::DEFAULT_WEBDRIVER_PORT);
+        }
+        return run_headless(args);
+    }
 
     let _webdriver_server = match args.remote_debugging_port {
         Some(port) => match engine::servo::WebDriverServer::start(port) {
@@ -252,6 +281,83 @@ pub fn run_with_args(args: CliArgs) -> iced::Result {
         ..Default::default()
     })
     .run()
+}
+
+/// Runs Neoweb in headless mode without initializing a Wayland window or Iced GUI loop.
+/// Drives the `ServoEngine` and `NeowebApp` state via the W3C WebDriver BiDi bridge.
+pub fn run_headless(args: CliArgs) -> iced::Result {
+    let port = args
+        .remote_debugging_port
+        .unwrap_or(engine::servo::DEFAULT_WEBDRIVER_PORT);
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<engine::servo::WebDriverBridgeMessage>();
+    engine::servo::register_webdriver_bridge(tx);
+
+    let server = match engine::servo::WebDriverServer::start(port) {
+        Ok(s) => {
+            info!(
+                "Headless WebDriver BiDi listening on {} (HTTP {})",
+                s.ws_url(),
+                s.url()
+            );
+            eprintln!("Headless WebDriver BiDi listening on {}", s.ws_url());
+            s
+        }
+        Err(e) => {
+            tracing::error!(
+                "Failed to start headless W3C WebDriver BiDi server on 127.0.0.1:{}: {}",
+                port,
+                e
+            );
+            return Err(iced::Error::ExecutorCreationFailed(
+                iced::futures::io::Error::other(e),
+            ));
+        }
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| iced::Error::ExecutorCreationFailed(iced::futures::io::Error::other(e)))?;
+
+    let (mut app, _init_task) = app::NeowebApp::new_with_url(args.initial_url.as_deref());
+
+    rt.block_on(async {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Received SIGINT/Ctrl-C in headless mode, shutting down cleanly...");
+                    break;
+                }
+                Some(bridge_msg) = rx.recv() => {
+                    let pair_opt = bridge_msg.0.lock().ok().and_then(|mut g| g.take());
+                    if let Some((req, reply_tx)) = pair_opt {
+                        let res = app.handle_webdriver_request(req);
+                        let _ = reply_tx.send(res);
+                        if app.is_empty() {
+                            info!("All tabs closed in headless mode, exiting...");
+                            break;
+                        }
+                    }
+                }
+                _ = interval.tick() => {
+                    let _ = app.update(app::Message::Tick);
+                    if app.is_empty() {
+                        info!("All tabs closed in headless mode, exiting...");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    app.lua_runtime.emit_signal("close", "");
+    app.tabs.close_all();
+    crate::engine::servo::shutdown_servo();
+    drop(server);
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -337,5 +443,25 @@ mod tests {
         let args_single = CliArgs::parse_from(["--single-process", "about:help"]);
         assert!(args_single.single_process);
         assert_eq!(args_single.initial_url.as_deref(), Some("about:help"));
+
+        // Headless flag variants
+        let args_headless = CliArgs::parse_from(["--headless", "about:blank"]);
+        assert!(args_headless.headless);
+        assert_eq!(
+            args_headless.remote_debugging_port,
+            Some(engine::servo::DEFAULT_WEBDRIVER_PORT)
+        );
+        assert_eq!(args_headless.initial_url.as_deref(), Some("about:blank"));
+
+        let args_h = CliArgs::parse_from(["-H", "--port", "5055"]);
+        assert!(args_h.headless);
+        assert_eq!(args_h.remote_debugging_port, Some(5055));
+
+        let args_headless_bool = CliArgs::parse_from(["--headless=false"]);
+        assert!(!args_headless_bool.headless);
+
+        let args_headless_true = CliArgs::parse_from(["--headless=true", "--port=6066"]);
+        assert!(args_headless_true.headless);
+        assert_eq!(args_headless_true.remote_debugging_port, Some(6066));
     }
 }

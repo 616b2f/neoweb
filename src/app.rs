@@ -39,6 +39,7 @@ pub struct NeowebApp {
     pub cursor_position: iced::Point,
     pub window_width: f32,
     pub viewport_bounds: iced::Rectangle,
+    pub cookies: Vec<crate::engine::servo::WebDriverCookie>,
 }
 
 impl NeowebApp {
@@ -105,6 +106,7 @@ impl NeowebApp {
             cursor_position: iced::Point::ORIGIN,
             window_width: 1280.0,
             viewport_bounds,
+            cookies: Vec::new(),
         };
 
         let init_task = app.drain_lua_messages();
@@ -118,6 +120,10 @@ impl NeowebApp {
             .get(self.tabs.active_index())
             .map(|t| format!("Neoweb - {}", t.title()))
             .unwrap_or_else(|| "Neoweb".to_string())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -1038,6 +1044,92 @@ impl NeowebApp {
                 }
                 let _ = self.poll_active_engine();
                 Ok(json!({}))
+            }
+            WebDriverAppRequest::GetCookies => {
+                let _ = self.poll_active_engine();
+                if let Ok(cookie_str) = self.tabs.active_engine_mut().eval_js("document.cookie") {
+                    for pair in cookie_str.split(';') {
+                        let trimmed = pair.trim();
+                        if let Some((name, val)) = trimmed.split_once('=') {
+                            let n = name.trim();
+                            let v = val.trim();
+                            if !n.is_empty() && !self.cookies.iter().any(|c| c.name == n) {
+                                self.cookies.push(crate::engine::servo::WebDriverCookie {
+                                    name: n.to_string(),
+                                    value: v.to_string(),
+                                    path: Some("/".to_string()),
+                                    domain: None,
+                                    secure: Some(false),
+                                    http_only: Some(false),
+                                    expiry: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(serde_json::to_value(&self.cookies).unwrap_or_else(|_| json!([])))
+            }
+            WebDriverAppRequest::AddCookie {
+                name,
+                value,
+                path,
+                domain,
+                secure,
+                http_only,
+                expiry,
+            } => {
+                let _ = self.poll_active_engine();
+                let effective_path = path.clone().unwrap_or_else(|| "/".to_string());
+                let effective_domain = domain.clone().unwrap_or_else(|| {
+                    url::Url::parse(self.tabs.active_engine().uri())
+                        .ok()
+                        .and_then(|u| u.host_str().map(ToString::to_string))
+                        .unwrap_or_else(|| "localhost".to_string())
+                });
+
+                self.cookies.retain(|c| c.name != name);
+                self.cookies.push(crate::engine::servo::WebDriverCookie {
+                    name: name.clone(),
+                    value: value.clone(),
+                    path: Some(effective_path.clone()),
+                    domain: Some(effective_domain),
+                    secure,
+                    http_only,
+                    expiry,
+                });
+
+                if !http_only.unwrap_or(false) {
+                    let mut cookie_expr =
+                        format!("document.cookie = '{}={}; path={}'", name, value, effective_path);
+                    if secure.unwrap_or(false) {
+                        cookie_expr.push_str("; Secure");
+                    }
+                    if let Some(exp) = expiry {
+                        cookie_expr.push_str(&format!("; max-age={}", exp));
+                    }
+                    let _ = self.tabs.active_engine_mut().eval_js(&cookie_expr);
+                }
+                let _ = self.poll_active_engine();
+                Ok(Value::Null)
+            }
+            WebDriverAppRequest::DeleteCookie(name) => {
+                let _ = self.poll_active_engine();
+                self.cookies.retain(|c| c.name != name);
+                let delete_expr = format!(
+                    "document.cookie = '{}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/;'",
+                    name
+                );
+                let _ = self.tabs.active_engine_mut().eval_js(&delete_expr);
+                let _ = self.poll_active_engine();
+                Ok(Value::Null)
+            }
+            WebDriverAppRequest::DeleteCookies => {
+                let _ = self.poll_active_engine();
+                self.cookies.clear();
+                let clear_expr = "document.cookie.split(';').forEach(function(c) { document.cookie = c.replace(/^ +/, '').replace(/=.*/, '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'); });";
+                let _ = self.tabs.active_engine_mut().eval_js(clear_expr);
+                let _ = self.poll_active_engine();
+                Ok(Value::Null)
             }
         }
     }

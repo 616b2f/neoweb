@@ -17,6 +17,6 @@ pub use host::{
 };
 pub use webdriver::{
     DEFAULT_REMOTE_DEBUGGING_PORT, DEFAULT_WEBDRIVER_PORT, ELEMENT_KEY, ServoWebDriverClient,
-    WebDriverAppRequest, WebDriverBiDiClient, WebDriverBridgeMessage, WebDriverErrorResponse,
-    WebDriverServer, WebDriverTestHarness, register_webdriver_bridge,
+    WebDriverAppRequest, WebDriverBiDiClient, WebDriverBridgeMessage, WebDriverCookie,
+    WebDriverErrorResponse, WebDriverServer, WebDriverTestHarness, register_webdriver_bridge,
 };
