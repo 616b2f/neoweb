@@ -21,6 +21,8 @@ pub struct ServoTabState {
     pub pending_dialog: Option<(u64, EmbedderControlId, SimpleDialog)>,
     pub hide_control_id: Option<EmbedderControlId>,
     pub crashed: bool,
+    pub pending_history: Option<(Vec<url::Url>, usize)>,
+    pub completed_traversals: Vec<servo::TraversalId>,
 }
 
 pub struct ServoTabDelegate {
@@ -77,6 +79,20 @@ impl WebViewDelegate for ServoTabDelegate {
         if let Ok(mut state) = self.state.lock() {
             state.crashed = true;
         }
+    }
+
+    fn notify_history_changed(&self, _webview: WebView, entries: Vec<url::Url>, current: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            state.pending_history = Some((entries, current));
+        }
+        self.needs_paint.store(true, Ordering::SeqCst);
+    }
+
+    fn notify_traversal_complete(&self, _webview: WebView, traversal_id: servo::TraversalId) {
+        if let Ok(mut state) = self.state.lock() {
+            state.completed_traversals.push(traversal_id);
+        }
+        self.needs_paint.store(true, Ordering::SeqCst);
     }
 
     fn request_navigation(&self, _webview: WebView, navigation_request: NavigationRequest) {

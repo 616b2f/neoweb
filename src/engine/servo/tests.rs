@@ -220,6 +220,66 @@ fn test_servo_engine_in_page_and_spa_history_recording_and_traversal() {
 }
 
 #[test]
+fn test_servo_engine_constellation_history_and_traversal_complete() {
+    let mut engine = ServoEngine::new("https://example.com/page1");
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_title = Some("Example Page 1".to_string());
+    }
+    let _ = engine.poll_events();
+    assert_eq!(engine.history()[0].title, "Example Page 1");
+
+    let u1 = url::Url::parse("https://example.com/page1").unwrap();
+    let u2 = url::Url::parse("https://example.com/page2").unwrap();
+    let u3 = url::Url::parse("https://example.com/page3").unwrap();
+
+    // 1. Simulate Constellation notify_history_changed with 3 URLs and current = 2
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_history = Some((vec![u1.clone(), u2.clone(), u3.clone()], 2));
+    }
+    let _ = engine.poll_events();
+
+    assert_eq!(engine.history().len(), 3);
+    assert_eq!(engine.current_index(), 2);
+    assert_eq!(engine.uri(), "https://example.com/page3");
+    // Verify cached title for page 1 was preserved from earlier entry
+    assert_eq!(engine.history()[0].title, "Example Page 1");
+    assert!(engine.can_go_back());
+    assert!(!engine.can_go_forward());
+
+    // 2. Backward traversal with <C-o> updates current_index immediately (Rule 6)
+    engine.go_back();
+    assert_eq!(engine.current_index(), 1);
+    assert!(engine.is_traversing_history());
+
+    // 3. Simulate Constellation delivering notify_history_changed confirming current = 1
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_history = Some((vec![u1, u2, u3], 1));
+    }
+    let _ = engine.poll_events();
+    assert_eq!(engine.current_index(), 1);
+    assert_eq!(engine.uri(), "https://example.com/page2");
+    assert!(!engine.is_traversing_history());
+    assert!(engine.can_go_back());
+    assert!(engine.can_go_forward());
+
+    // 4. Simulate notify_traversal_complete with TraversalId
+    let traversal_id = servo::TraversalId::new();
+    engine.pending_traversal = Some(traversal_id.clone());
+    assert!(engine.is_traversing_history());
+
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.completed_traversals.push(traversal_id);
+    }
+    let _ = engine.poll_events();
+    assert!(!engine.is_traversing_history());
+    assert!(engine.pending_traversal().is_none());
+}
+
+#[test]
 fn test_servo_engine_resize_and_render_frame() {
     let mut engine = ServoEngine::new("about:neoweb");
     assert_eq!(engine.viewport_size(), (1280, 784));

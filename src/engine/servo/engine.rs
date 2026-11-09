@@ -82,6 +82,7 @@ pub struct ServoEngine {
     history: Vec<NavigationEntry>,
     current_index: usize,
     is_traversing_history: bool,
+    pub(crate) pending_traversal: Option<servo::TraversalId>,
     width: u32,
     height: u32,
     frame: Option<RenderFrame>,
@@ -117,6 +118,7 @@ impl ServoEngine {
             history: Vec::new(),
             current_index: 0,
             is_traversing_history: false,
+            pending_traversal: None,
             width: 1280,
             height: 784,
             frame: None,
@@ -209,7 +211,12 @@ impl ServoEngine {
 
     /// Returns whether the engine is currently traversing session history.
     pub fn is_traversing_history(&self) -> bool {
-        self.is_traversing_history
+        self.is_traversing_history || self.pending_traversal.is_some()
+    }
+
+    /// Returns the active in-flight traversal ID, if any.
+    pub fn pending_traversal(&self) -> Option<&servo::TraversalId> {
+        self.pending_traversal.as_ref()
     }
 
     /// Renders an SVG markup string into raw RGBA bytes at the specified dimensions
@@ -920,6 +927,7 @@ impl WebEngine for ServoEngine {
 
     fn load_url(&mut self, url: &str) {
         self.is_traversing_history = false;
+        self.pending_traversal = None;
         let normalized = Self::normalize_url(url);
         self.uri = normalized.clone();
         self.status = LoadStatus::Provisional;
@@ -1134,6 +1142,7 @@ impl WebEngine for ServoEngine {
 
             if self.uri.starts_with("about:") {
                 self.is_traversing_history = false;
+                self.pending_traversal = None;
                 self.is_about_page = true;
                 if let Some(wv) = &self.webview {
                     wv.hide();
@@ -1145,7 +1154,7 @@ impl WebEngine for ServoEngine {
                 self.is_about_page = false;
                 wv.show();
                 wv.set_focused(true);
-                wv.go_back(1);
+                self.pending_traversal = Some(wv.go_back(1));
             } else {
                 self.fetch_web_page_async(self.uri.clone());
             }
@@ -1173,6 +1182,7 @@ impl WebEngine for ServoEngine {
 
             if self.uri.starts_with("about:") {
                 self.is_traversing_history = false;
+                self.pending_traversal = None;
                 self.is_about_page = true;
                 if let Some(wv) = &self.webview {
                     wv.hide();
@@ -1184,7 +1194,7 @@ impl WebEngine for ServoEngine {
                 self.is_about_page = false;
                 wv.show();
                 wv.set_focused(true);
-                wv.go_forward(1);
+                self.pending_traversal = Some(wv.go_forward(1));
             } else {
                 self.fetch_web_page_async(self.uri.clone());
             }
@@ -1928,10 +1938,47 @@ impl WebEngine for ServoEngine {
                     .push(EngineEvent::StatusChanged(LoadStatus::Failed));
             }
 
-            if let Some(url) = state.pending_url.take() {
+            // 1. Process completed history traversals from Servo Constellation
+            if let Some(pending_id) = &self.pending_traversal
+                && state.completed_traversals.iter().any(|id| id == pending_id)
+            {
+                self.pending_traversal = None;
+                self.is_traversing_history = false;
+            }
+            state.completed_traversals.clear();
+
+            // 2. Authoritative history synchronization from Servo Constellation
+            if let Some((entries, current)) = state.pending_history.take() {
+                self.pending_traversal = None;
+                self.is_traversing_history = false;
+                let mut new_history = Vec::with_capacity(entries.len());
+                for url in &entries {
+                    let u_str = url.to_string();
+                    if let Some(existing) = self.history.iter().find(|e| {
+                        e.uri == u_str
+                            || e.uri.trim_end_matches('/') == u_str.trim_end_matches('/')
+                    }) {
+                        new_history.push(existing.clone());
+                    } else {
+                        new_history.push(NavigationEntry {
+                            uri: u_str,
+                            title: self.title.clone(),
+                            favicon: self.favicon.clone(),
+                        });
+                    }
+                }
+                self.history = new_history;
+                if !self.history.is_empty() {
+                    self.current_index = current.min(self.history.len() - 1);
+                    if let Some(entry) = self.history.get(self.current_index) {
+                        self.uri = entry.uri.clone();
+                        self.events.push(EngineEvent::UriChanged(self.uri.clone()));
+                    }
+                }
+            } else if let Some(url) = state.pending_url.take() {
                 let is_spurious_blank = url == "about:blank" && !self.is_about_page;
                 if !is_spurious_blank {
-                    if self.is_traversing_history {
+                    if self.is_traversing_history || self.pending_traversal.is_some() {
                         if self
                             .history
                             .get(self.current_index)
@@ -1939,6 +1986,7 @@ impl WebEngine for ServoEngine {
                             .unwrap_or(false)
                         {
                             self.is_traversing_history = false;
+                            self.pending_traversal = None;
                         }
                         self.uri = url.clone();
                         self.events.push(EngineEvent::UriChanged(url));
