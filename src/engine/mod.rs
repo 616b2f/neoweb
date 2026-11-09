@@ -150,6 +150,7 @@ pub trait WebEngine {
     fn follow_hint(&mut self, key: &str) -> Option<String>;
     fn activate_follow_mode(&mut self) {}
     fn clear_hints(&mut self) {}
+    fn set_hints_for_testing(&mut self, _hints: Vec<HintItem>) {}
 
     fn search(&mut self, _query: Option<&str>, _opts: SearchOptions) -> Option<SearchResult> {
         None

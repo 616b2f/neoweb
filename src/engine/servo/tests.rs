@@ -4,7 +4,7 @@ use super::delegate::{ServoTabDelegate, ServoTabState};
 use super::engine::ServoEngine;
 use super::host::shutdown_servo;
 use super::webdriver::ServoWebDriverClient;
-use crate::engine::{LoadStatus, WebEngine};
+use crate::engine::{HintItem, LoadStatus, WebEngine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -353,10 +353,7 @@ fn test_software_rendering_context() {
 fn test_servo_tab_delegate_crash_handling() {
     let state = Arc::new(Mutex::new(ServoTabState::default()));
     let needs_paint = Arc::new(AtomicBool::new(false));
-    let _delegate = ServoTabDelegate {
-        state: state.clone(),
-        needs_paint: needs_paint.clone(),
-    };
+    let _delegate = ServoTabDelegate::new(state.clone(), needs_paint.clone());
 
     assert!(!state.lock().unwrap().crashed);
     assert!(!needs_paint.load(Ordering::SeqCst));
@@ -367,6 +364,41 @@ fn test_servo_tab_delegate_crash_handling() {
         s.crashed = true;
     }
     assert!(state.lock().unwrap().crashed);
+}
+
+#[test]
+fn test_servo_tab_delegate_console_message_dampening() {
+    let state = Arc::new(Mutex::new(ServoTabState::default()));
+    let needs_paint = Arc::new(AtomicBool::new(false));
+    let delegate = ServoTabDelegate::new(state, needs_paint);
+
+    // Verify initial dampener state
+    {
+        let dampener = delegate.dampener.lock().unwrap();
+        assert_eq!(dampener.entry_count(), 0);
+    }
+
+    // Process a console error message through the delegate's dampener
+    {
+        let mut dampener = delegate.dampener.lock().unwrap();
+        let outputs = dampener.process_message(
+            servo::ConsoleLogLevel::Error,
+            "TypeError: Cannot read properties of null",
+        );
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            outputs[0].message,
+            "[Neoweb JS] TypeError: Cannot read properties of null"
+        );
+        assert_eq!(dampener.entry_count(), 1);
+
+        // Immediate duplicate is throttled
+        let dupe_outputs = dampener.process_message(
+            servo::ConsoleLogLevel::Error,
+            "TypeError: Cannot read properties of null",
+        );
+        assert!(dupe_outputs.is_empty());
+    }
 }
 
 #[test]
@@ -578,6 +610,79 @@ fn test_servo_engine_follow_mode_lifecycle() {
 
     engine.clear_hints();
     assert!(engine.generate_hints().is_empty());
+}
+
+#[test]
+fn test_servo_engine_follow_hint_prefix_disambiguation_and_backspace() {
+    let mut engine = ServoEngine::new("about:blank");
+    engine.hints = vec![
+        HintItem {
+            key: "ab".to_string(),
+            label: "Link AB".to_string(),
+            uri: "https://example.com/ab".to_string(),
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 20.0,
+        },
+        HintItem {
+            key: "ac".to_string(),
+            label: "Link AC".to_string(),
+            uri: "https://example.com/ac".to_string(),
+            x: 10.0,
+            y: 40.0,
+            width: 100.0,
+            height: 20.0,
+        },
+    ];
+
+    // 1. Partial prefix "a" has longer candidates ("ab", "ac") -> must NOT navigate yet
+    let res_a = engine.follow_hint("a");
+    assert_eq!(
+        res_a, None,
+        "Typing 'a' should not navigate while 'ab' and 'ac' exist"
+    );
+
+    // 2. Full query "ab" has no longer candidates -> returns exact match target URI
+    let res_ab = engine.follow_hint("ab");
+    assert_eq!(
+        res_ab,
+        Some("https://example.com/ab".to_string()),
+        "Typing 'ab' must match and select Link AB"
+    );
+
+    // 3. Empty query (e.g. from Backspace) resets filtering and does not navigate
+    let res_empty = engine.follow_hint("");
+    assert_eq!(res_empty, None);
+
+    // 4. Verify non-greedy guard with mixed single/multi-character hints: "a" and "ab"
+    engine.hints = vec![
+        HintItem {
+            key: "a".to_string(),
+            label: "Link A".to_string(),
+            uri: "https://example.com/a".to_string(),
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 20.0,
+        },
+        HintItem {
+            key: "ab".to_string(),
+            label: "Link AB".to_string(),
+            uri: "https://example.com/ab".to_string(),
+            x: 10.0,
+            y: 40.0,
+            width: 100.0,
+            height: 20.0,
+        },
+    ];
+    let res_mixed_a = engine.follow_hint("a");
+    assert_eq!(
+        res_mixed_a, None,
+        "Typing 'a' must not preemptively navigate when longer candidate 'ab' shares prefix"
+    );
+    let res_mixed_ab = engine.follow_hint("ab");
+    assert_eq!(res_mixed_ab, Some("https://example.com/ab".to_string()));
 }
 
 #[test]

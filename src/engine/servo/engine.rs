@@ -1,7 +1,10 @@
 //! ServoEngine implementation of WebEngine trait embedding Servo constellation pipeline.
 
 use super::delegate::{ServoTabDelegate, ServoTabState};
-use super::hints::{HINT_CLEANUP_SCRIPT, HINT_EXTRACTION_SCRIPT, HINT_KEYS, HintJson};
+use super::hints::{
+    HINT_CLEANUP_SCRIPT, HINT_EXTRACTION_SCRIPT, HintJson, generate_hint_filter_script,
+    generate_hint_keys,
+};
 use super::host::ServoHost;
 use super::search::{
     SEARCH_CLEAR_SCRIPT, SearchMatchPayload, build_search_script, collect_builtin_page_matches,
@@ -87,7 +90,7 @@ pub struct ServoEngine {
     height: u32,
     frame: Option<RenderFrame>,
     events: Vec<EngineEvent>,
-    hints: Vec<HintItem>,
+    pub(crate) hints: Vec<HintItem>,
     pending_hints: Arc<Mutex<Option<Vec<HintItem>>>>,
     active_search: Option<SearchResult>,
     last_search_query: Option<String>,
@@ -143,10 +146,10 @@ impl ServoEngine {
 
     fn ensure_webview(&mut self, initial_url: Option<url::Url>) -> Result<(), String> {
         if self.webview.is_none() {
-            let delegate = Rc::new(ServoTabDelegate {
-                state: self.tab_state.clone(),
-                needs_paint: self.needs_paint.clone(),
-            });
+            let delegate = Rc::new(ServoTabDelegate::new(
+                self.tab_state.clone(),
+                self.needs_paint.clone(),
+            ));
             let initial_url_clone = initial_url.clone();
             let psize = dpi::PhysicalSize::new(self.width.max(100), self.height.max(100));
             let webview_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -443,8 +446,9 @@ impl ServoEngine {
             ));
             y += 25;
 
+            let hint_keys = generate_hint_keys(page.links.len());
             for (idx, (label, href)) in page.links.iter().take(25).enumerate() {
-                let hint_key = HINT_KEYS.get(idx).unwrap_or(&"?");
+                let hint_key = hint_keys.get(idx).map(|s| s.as_str()).unwrap_or("?");
                 let label_escaped =
                     xml_escape_highlighted(label, self.active_search.as_ref(), cs, &mut mc);
                 let href_escaped =
@@ -544,10 +548,11 @@ impl ServoEngine {
                     start_y += 25; // Links header
 
                     let content_width = self.width.saturating_sub(80).min(750);
+                    let hint_keys = generate_hint_keys(page.links.len());
                     for (idx, (label, href)) in page.links.iter().take(25).enumerate() {
-                        if let Some(&key) = HINT_KEYS.get(idx) {
+                        if let Some(key) = hint_keys.get(idx) {
                             self.hints.push(HintItem {
-                                key: key.to_string(),
+                                key: key.clone(),
                                 label: label.clone(),
                                 uri: href.clone(),
                                 x: 40.0,
@@ -1345,49 +1350,86 @@ impl WebEngine for ServoEngine {
     }
 
     fn follow_hint(&mut self, key: &str) -> Option<String> {
-        let matching = self
-            .hints
-            .iter()
-            .find(|h| h.key.eq_ignore_ascii_case(key))
-            .cloned();
-
-        if let Some(wv) = &self.webview {
-            let key_escaped = key
-                .to_ascii_lowercase()
-                .replace('\\', "\\\\")
-                .replace('\'', "\\'");
-            let script = format!(
-                r#"
-                (function() {{
-                    var key = '{key_escaped}';
-                    var el = document.querySelector('[data-neoweb-hint="' + key + '"]');
-                    var old = document.getElementById('__neoweb_hints_overlay');
-                    if (old) old.remove();
-                    var tagged = document.querySelectorAll('[data-neoweb-hint]');
-                    for (var i = 0; i < tagged.length; i++) {{
-                        tagged[i].removeAttribute('data-neoweb-hint');
-                    }}
-                    if (el) {{
-                        var tag = el.tagName.toLowerCase();
-                        if (tag === 'input' || tag === 'textarea' || tag === 'select') {{
-                            el.focus();
-                            if (el.select) el.select();
-                        }} else {{
-                            el.click();
-                        }}
-                        return el.href || el.getAttribute('href') || '';
-                    }}
-                    return '';
-                }})()
-                "#
-            );
-            let needs_paint = self.needs_paint.clone();
-            wv.evaluate_javascript(script, move |_| {
-                needs_paint.store(true, Ordering::SeqCst);
-            });
+        if let Ok(mut lock) = self.pending_hints.lock()
+            && let Some(hints) = lock.take()
+        {
+            self.hints = hints;
         }
 
-        matching.map(|h| h.uri)
+        let query = key.trim();
+        let query_lower = query.to_ascii_lowercase();
+
+        if query.is_empty() {
+            if let Some(wv) = &self.webview {
+                let script = generate_hint_filter_script("");
+                let needs_paint = self.needs_paint.clone();
+                wv.evaluate_javascript(script, move |_| {
+                    needs_paint.store(true, Ordering::SeqCst);
+                });
+            }
+            return None;
+        }
+
+        let has_longer_candidates = self.hints.iter().any(|h| {
+            h.key.len() > query.len() && h.key.to_ascii_lowercase().starts_with(&query_lower)
+        });
+
+        let exact_match = self
+            .hints
+            .iter()
+            .find(|h| h.key.eq_ignore_ascii_case(query))
+            .cloned();
+
+        if has_longer_candidates {
+            if let Some(wv) = &self.webview {
+                let script = generate_hint_filter_script(query);
+                let needs_paint = self.needs_paint.clone();
+                wv.evaluate_javascript(script, move |_| {
+                    needs_paint.store(true, Ordering::SeqCst);
+                });
+            }
+            return None;
+        }
+
+        if let Some(matching) = exact_match {
+            if let Some(wv) = &self.webview {
+                let key_escaped = query_lower
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'");
+                let script = format!(
+                    r#"
+                    (function() {{
+                        var key = '{key_escaped}';
+                        var el = document.querySelector('[data-neoweb-hint="' + key + '"]');
+                        var old = document.getElementById('__neoweb_hints_overlay');
+                        if (old) old.remove();
+                        var tagged = document.querySelectorAll('[data-neoweb-hint]');
+                        for (var i = 0; i < tagged.length; i++) {{
+                            tagged[i].removeAttribute('data-neoweb-hint');
+                        }}
+                        if (el) {{
+                            var tag = el.tagName.toLowerCase();
+                            if (tag === 'input' || tag === 'textarea' || tag === 'select') {{
+                                el.focus();
+                                if (el.select) el.select();
+                            }} else {{
+                                el.click();
+                            }}
+                            return el.href || el.getAttribute('href') || '';
+                        }}
+                        return '';
+                    }})()
+                    "#
+                );
+                let needs_paint = self.needs_paint.clone();
+                wv.evaluate_javascript(script, move |_| {
+                    needs_paint.store(true, Ordering::SeqCst);
+                });
+            }
+            return Some(matching.uri);
+        }
+
+        None
     }
 
     fn activate_follow_mode(&mut self) {
@@ -1440,6 +1482,10 @@ impl WebEngine for ServoEngine {
         if self.is_about_page {
             self.update_offscreen_frame();
         }
+    }
+
+    fn set_hints_for_testing(&mut self, hints: Vec<HintItem>) {
+        self.hints = hints;
     }
 
     fn search(&mut self, query_opt: Option<&str>, mut opts: SearchOptions) -> Option<SearchResult> {

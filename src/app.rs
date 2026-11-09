@@ -477,9 +477,6 @@ impl NeowebApp {
                 self.poll_active_engine()
             }
             LuaToRustMsg::FollowHint(query) => {
-                if query.is_empty() {
-                    return Task::none();
-                }
                 if let Some(target_url) = self.tabs.active_engine_mut().follow_hint(&query) {
                     let follow_target = self.lua_runtime.get_follow_target();
                     self.lua_runtime.set_mode("normal");
@@ -494,7 +491,7 @@ impl NeowebApp {
                             self.tabs.active_engine_mut().load_url(&target_url);
                         }
                     }
-                } else {
+                } else if !query.is_empty() {
                     let hints = self.tabs.active_engine_mut().generate_hints();
                     if !hints.is_empty()
                         && !hints
@@ -502,6 +499,8 @@ impl NeowebApp {
                             .any(|h| h.key.to_lowercase().starts_with(&query.to_lowercase()))
                     {
                         self.lua_runtime.pop_follow_query();
+                        let new_query = self.lua_runtime.get_follow_query();
+                        self.tabs.active_engine_mut().follow_hint(&new_query);
                     }
                 }
                 Task::none()
@@ -1455,6 +1454,59 @@ mod tests {
 
         // 2. View renders safely with or without active dialog
         let _ = app.view();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_app_follow_hint_prefix_disambiguation_lifecycle() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("neoweb_test_app_follow_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let (mut app, _task) = NeowebApp::with_config_dir(Some(temp_dir.clone()));
+
+        // 1. Enter follow mode
+        let _ = app.handle_lua_msg(crate::lua::LuaToRustMsg::SetMode("follow".to_string()));
+        app.lua_runtime.set_mode("follow");
+        assert_eq!(app.lua_runtime.get_mode(), "follow");
+
+        // 2. Set multi-character hints with shared prefix on active engine: "ab" and "ac"
+        app.tabs.active_engine_mut().set_hints_for_testing(vec![
+            crate::engine::HintItem {
+                key: "ab".to_string(),
+                label: "Target AB".to_string(),
+                uri: "about:help".to_string(),
+                x: 10.0,
+                y: 10.0,
+                width: 100.0,
+                height: 20.0,
+            },
+            crate::engine::HintItem {
+                key: "ac".to_string(),
+                label: "Target AC".to_string(),
+                uri: "about:blank".to_string(),
+                x: 10.0,
+                y: 40.0,
+                width: 100.0,
+                height: 20.0,
+            },
+        ]);
+
+        // 3. Send FollowHint("a") -> partial prefix
+        // Must NOT trigger navigation, mode remains "follow"
+        let _ = app.handle_lua_msg(crate::lua::LuaToRustMsg::FollowHint("a".to_string()));
+        assert_eq!(app.lua_runtime.get_mode(), "follow");
+        assert_ne!(app.tabs.active_tab().uri(), "about:help");
+
+        // 4. Send FollowHint("") (e.g. user backspaced) -> mode remains "follow"
+        let _ = app.handle_lua_msg(crate::lua::LuaToRustMsg::FollowHint("".to_string()));
+        assert_eq!(app.lua_runtime.get_mode(), "follow");
+
+        // 5. Send FollowHint("ab") -> exact match
+        // Mode transitions to "normal", active tab navigates to about:help
+        let _ = app.handle_lua_msg(crate::lua::LuaToRustMsg::FollowHint("ab".to_string()));
+        assert_eq!(app.lua_runtime.get_mode(), "normal");
+        assert_eq!(app.tabs.active_tab().uri(), "about:help");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

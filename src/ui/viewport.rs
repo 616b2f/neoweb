@@ -23,9 +23,25 @@ impl<Message> iced::widget::canvas::Program<Message> for HintCanvasOverlay {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<iced::widget::canvas::Geometry> {
         let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        let query_lower = self.hint_query.to_ascii_lowercase();
+
         for hint in &self.hints {
-            let is_match = hint.key.starts_with(&self.hint_query);
-            let bg_color = if is_match { ACCENT_YELLOW } else { FG_MUTED };
+            let key_lower = hint.key.to_ascii_lowercase();
+            let is_match = query_lower.is_empty() || key_lower.starts_with(&query_lower);
+
+            let (bg_color, text_color, border_color) = if is_match {
+                if !query_lower.is_empty() {
+                    (ACCENT_RED, iced::Color::WHITE, BG_DARK)
+                } else {
+                    (ACCENT_YELLOW, iced::Color::BLACK, BG_DARK)
+                }
+            } else {
+                (
+                    iced::Color::from_rgba(0.4, 0.4, 0.4, 0.15),
+                    iced::Color::from_rgba(0.2, 0.2, 0.2, 0.25),
+                    iced::Color::from_rgba(0.1, 0.1, 0.1, 0.15),
+                )
+            };
 
             let text_str = format!("[{}]", hint.key);
             let badge_w = (text_str.len() as f32 * 8.5 + 8.0).max(28.0);
@@ -39,13 +55,13 @@ impl<Message> iced::widget::canvas::Program<Message> for HintCanvasOverlay {
             frame.stroke(
                 &rect_path,
                 iced::widget::canvas::Stroke::default()
-                    .with_color(BG_DARK)
+                    .with_color(border_color)
                     .with_width(1.0),
             );
             frame.fill_text(iced::widget::canvas::Text {
                 content: text_str,
                 position: iced::Point::new(hint.x + 3.0, hint.y + 2.0),
-                color: iced::Color::BLACK,
+                color: text_color,
                 size: 11.0.into(),
                 font: iced::Font::MONOSPACE,
                 ..Default::default()

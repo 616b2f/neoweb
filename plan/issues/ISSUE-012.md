@@ -2,7 +2,7 @@
 {
   "id": "ISSUE-012",
   "title": "Follow mode hint prefix collision prevents selecting multi-character hints",
-  "status": "ready_to_build",
+  "status": "completed",
   "priority": "high",
   "dependencies": [],
   "decisions": [],
@@ -58,11 +58,11 @@ When follow mode (`f`, `F`, `;d`) is activated on pages with numerous links, hin
    - Allow `<BS>` / `<C-h>` to pop the query buffer and restore previous candidate badges.
 
 ### Acceptance Criteria
-- [ ] Implement strictly prefix-free hint generation in `src/engine/servo/hints.rs` (no hint key is a prefix of another).
-- [ ] Guard `follow_hint` matching so multi-character hints with shared prefixes are not preempted by single-character matches.
-- [ ] Dynamic visual filtering of badges during query typing (dimming non-matching badges, highlighting prefix matches).
-- [ ] Backspace (`<BS>`) cleanly pops the typed query character and restores candidate badges without exiting follow mode.
-- [ ] Automated tests covering:
+- [x] Implement strictly prefix-free hint generation in `src/engine/servo/hints.rs` (no hint key is a prefix of another).
+- [x] Guard `follow_hint` matching so multi-character hints with shared prefixes are not preempted by single-character matches.
+- [x] Dynamic visual filtering of badges during query typing (dimming non-matching badges, highlighting prefix matches).
+- [x] Backspace (`<BS>`) cleanly pops the typed query character and restores candidate badges without exiting follow mode.
+- [x] Automated tests covering:
   - Prefix-free key generation for counts $N \le 26$ and $N > 26$.
   - Disambiguation when multiple keys share prefixes.
   - Full typing sequence `"a"` $\to$ `"ab"` successfully selecting the two-character hint.

@@ -2673,6 +2673,82 @@ mod tests {
     }
 
     #[test]
+    fn test_lua_follow_mode_typing_sequence_and_backspace_messages() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = LuaSender::new(tx);
+        let storage = Arc::new(Mutex::new(crate::storage::Storage::in_memory().unwrap()));
+        let temp_dir = std::env::temp_dir()
+            .join(format!("neoweb_lua_follow_seq_test_{}", std::process::id()));
+        let bm_path = temp_dir.join("Bookmarks");
+        let bookmarks = Arc::new(Mutex::new(crate::bookmarks::BookmarkStore::new(Some(
+            bm_path,
+        ))));
+        let runtime =
+            LuaRuntime::with_config_dir(sender, bookmarks, storage, Some(temp_dir.clone()))
+                .unwrap();
+        runtime.load_init_script();
+
+        // Drain initial messages
+        while rx.try_recv().is_ok() {}
+
+        // 1. Enter follow mode with 'f'
+        assert!(runtime.handle_key("f"));
+        assert_eq!(runtime.get_mode(), "follow");
+        assert_eq!(runtime.get_follow_query(), "");
+        match rx.try_recv().unwrap() {
+            LuaToRustMsg::SetMode(m) => assert_eq!(m, "follow"),
+            other => panic!("Unexpected msg: {:?}", other),
+        }
+
+        // 2. Type "a"
+        assert!(runtime.handle_key("a"));
+        assert_eq!(runtime.get_follow_query(), "a");
+        match rx.try_recv().unwrap() {
+            LuaToRustMsg::FollowHint(q) => assert_eq!(q, "a"),
+            other => panic!("Unexpected msg: {:?}", other),
+        }
+
+        // 3. Type "b" -> sequence "ab"
+        assert!(runtime.handle_key("b"));
+        assert_eq!(runtime.get_follow_query(), "ab");
+        match rx.try_recv().unwrap() {
+            LuaToRustMsg::FollowHint(q) => assert_eq!(q, "ab"),
+            other => panic!("Unexpected msg: {:?}", other),
+        }
+
+        // 4. Backspace -> pops "b", query returns to "a"
+        assert!(runtime.handle_key("<BS>"));
+        assert_eq!(runtime.get_follow_query(), "a");
+        match rx.try_recv().unwrap() {
+            LuaToRustMsg::FollowHint(q) => assert_eq!(q, "a"),
+            other => panic!("Unexpected msg: {:?}", other),
+        }
+
+        // 5. Backspace again -> pops "a", query returns to ""
+        assert!(runtime.handle_key("<BS>"));
+        assert_eq!(runtime.get_follow_query(), "");
+        match rx.try_recv().unwrap() {
+            LuaToRustMsg::FollowHint(q) => assert_eq!(q, ""),
+            other => panic!("Unexpected msg: {:?}", other),
+        }
+
+        // 6. Backspace when already empty -> remains empty and in follow mode
+        assert!(runtime.handle_key("<BS>"));
+        assert_eq!(runtime.get_follow_query(), "");
+        assert_eq!(runtime.get_mode(), "follow");
+
+        // 7. <Esc> exits follow mode cleanly
+        assert!(runtime.handle_key("<Esc>"));
+        assert_eq!(runtime.get_mode(), "normal");
+        match rx.try_recv().unwrap() {
+            LuaToRustMsg::SetMode(m) => assert_eq!(m, "normal"),
+            other => panic!("Unexpected msg: {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn test_download_command_and_follow_hint() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = LuaSender::new(tx);
