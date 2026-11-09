@@ -149,6 +149,17 @@
         "views"
       ],
       "color": "#3b82f6"
+    },
+    {
+      "name": "upgrade",
+      "description": "Upstream dependency upgrades, framework transitions, and toolchain updates",
+      "category": "maintenance",
+      "aliases": [
+        "update",
+        "dependency",
+        "deps"
+      ],
+      "color": null
     }
   ]
 }
