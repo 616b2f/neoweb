@@ -2,7 +2,7 @@
 {
   "id": "ISSUE-007",
   "title": "SpiderMonkey uncaught JS exception throttling and log dampening",
-  "status": "ready_to_build",
+  "status": "completed",
   "priority": "low",
   "dependencies": [],
   "decisions": [],
@@ -25,6 +25,6 @@ Prevent console log flood and performance degradation caused by high-frequency u
 - Gate detailed SpiderMonkey backtraces behind `RUST_LOG=servo=trace` or an explicit `--debug-js` CLI flag.
 
 ### Acceptance Criteria
-- [ ] Implement rate-limited / deduplicated JS exception logging in Servo embedder callbacks.
-- [ ] Suppress verbose multi-line backtraces by default unless `RUST_LOG` explicitly requests trace-level logging.
-- [ ] Unit test verifying repetitive JS exceptions are throttled without spamming logs.
+- [x] Implement rate-limited / deduplicated JS exception logging in Servo embedder callbacks.
+- [x] Suppress verbose multi-line backtraces by default unless `RUST_LOG` explicitly requests trace-level logging.
+- [x] Unit test verifying repetitive JS exceptions are throttled without spamming logs.

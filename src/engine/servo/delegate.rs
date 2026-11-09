@@ -1,5 +1,6 @@
 //! Servo WebView delegate and per-tab navigation state.
 
+use crate::engine::servo::dampening::SharedJsLogDampener;
 use servo::{
     EmbedderControl, EmbedderControlId, LoadStatus, NavigationRequest, SimpleDialog, WebView,
     WebViewDelegate,
@@ -28,6 +29,31 @@ pub struct ServoTabState {
 pub struct ServoTabDelegate {
     pub state: Arc<Mutex<ServoTabState>>,
     pub needs_paint: Arc<AtomicBool>,
+    pub dampener: SharedJsLogDampener,
+}
+
+impl ServoTabDelegate {
+    /// Creates a new `ServoTabDelegate` with a default JavaScript exception dampener.
+    pub fn new(state: Arc<Mutex<ServoTabState>>, needs_paint: Arc<AtomicBool>) -> Self {
+        Self {
+            state,
+            needs_paint,
+            dampener: crate::engine::servo::dampening::JsLogDampener::new_shared(),
+        }
+    }
+
+    /// Creates a `ServoTabDelegate` using a specific shared exception dampener.
+    pub fn with_dampener(
+        state: Arc<Mutex<ServoTabState>>,
+        needs_paint: Arc<AtomicBool>,
+        dampener: SharedJsLogDampener,
+    ) -> Self {
+        Self {
+            state,
+            needs_paint,
+            dampener,
+        }
+    }
 }
 
 impl WebViewDelegate for ServoTabDelegate {
@@ -135,5 +161,11 @@ impl WebViewDelegate for ServoTabDelegate {
             state.hide_control_id = Some(control_id);
         }
         self.needs_paint.store(true, Ordering::SeqCst);
+    }
+
+    fn show_console_message(&self, _webview: WebView, level: servo::ConsoleLogLevel, message: String) {
+        if let Ok(mut dampener) = self.dampener.lock() {
+            dampener.log_console_message(level, &message);
+        }
     }
 }

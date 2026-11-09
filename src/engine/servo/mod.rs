@@ -1,5 +1,6 @@
 //! Servo WebEngine backend embedding the Servo browser engine.
 
+pub mod dampening;
 pub mod delegate;
 pub mod engine;
 pub mod hints;
@@ -10,6 +11,7 @@ pub mod webdriver;
 #[cfg(test)]
 mod tests;
 
+pub use dampening::{JsLogDampener, SharedJsLogDampener};
 pub use delegate::{ServoTabDelegate, ServoTabState};
 pub use engine::{ServoEngine, ServoWebPage};
 pub use host::{
