@@ -1,6 +1,18 @@
 {
   "labels": [
     {
+      "name": "auth",
+      "description": "Authentication protocols, WebAuthn, FIDO2, and credential management",
+      "category": "security",
+      "aliases": [
+        "webauthn",
+        "fido2",
+        "credentials",
+        "passkeys"
+      ],
+      "color": null
+    },
+    {
       "name": "bug",
       "description": "Defects, regressions, or incorrect system behavior",
       "category": "type",
