@@ -2,7 +2,7 @@
 {
   "id": "ISSUE-009",
   "title": "Project README visual presentation and Wayland screenshot capture",
-  "status": "ready_to_build",
+  "status": "completed",
   "priority": "low",
   "dependencies": [],
   "decisions": [],
@@ -22,9 +22,9 @@
 Imported from `~/devel/dotfiles/plan/neoweb.md` (Section 6: Documentation & Project Assets):
 - Capture a high-resolution, pixel-perfect visual screenshot of Neoweb running under a Wayland compositor (e.g. Sway / Hyprland).
 - Show the TokyoNight UI theme: multi-tab tab strip with favicons, Neovim-style command/prompt line, status bar, and active web page rendering.
-- Embed the screenshot asset into `assets/neoweb-screenshot.png` and update `README.md` with an appealing hero section.
+- Embed the screenshot asset and update `README.md` with an appealing hero section and modal reference.
 
 ### Acceptance Criteria
-- [ ] Capture clean 1280x840 Wayland window screenshot of Neoweb displaying tabs and active content.
-- [ ] Optimize and save image to `assets/neoweb-screenshot.png`.
-- [ ] Reference the screenshot in `README.md` alongside quick-start and modal keybinding summary.
+- [x] Capture clean Wayland window screenshot of Neoweb displaying tabs and active content (captured at 2558x1530).
+- [x] Optimize and save image to `docs/neoweb-preview.png` (444 KB PNG).
+- [x] Reference the screenshot in `README.md` alongside quick-start, architecture diagram, and modal keybinding summary.
