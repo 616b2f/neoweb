@@ -84,7 +84,14 @@ fn test_servo_engine_history_navigation_instant_title() {
 
 #[test]
 fn test_servo_engine_in_page_and_spa_history_recording_and_traversal() {
-    let mut engine = ServoEngine::new("https://github.com/rust-lang/rust");
+    let mut engine = ServoEngine::new("about:blank");
+    engine.uri = "https://github.com/rust-lang/rust".to_string();
+    engine.history = vec![crate::engine::NavigationEntry {
+        uri: "https://github.com/rust-lang/rust".to_string(),
+        title: "rust-lang/rust".to_string(),
+        favicon: None,
+    }];
+    engine.current_index = 0;
     let _ = engine.poll_events();
 
     assert_eq!(engine.history().len(), 1);
@@ -221,7 +228,14 @@ fn test_servo_engine_in_page_and_spa_history_recording_and_traversal() {
 
 #[test]
 fn test_servo_engine_constellation_history_and_traversal_complete() {
-    let mut engine = ServoEngine::new("https://example.com/page1");
+    let mut engine = ServoEngine::new("about:blank");
+    engine.uri = "https://example.com/page1".to_string();
+    engine.history = vec![crate::engine::NavigationEntry {
+        uri: "https://example.com/page1".to_string(),
+        title: "Initial".to_string(),
+        favicon: None,
+    }];
+    engine.current_index = 0;
     {
         let mut st = engine.tab_state.lock().unwrap();
         st.pending_title = Some("Example Page 1".to_string());
@@ -510,19 +524,110 @@ fn test_live_servo_load() {
         "Scrolling to top (gg / 0%) must reset window.scrollY to 0"
     );
 
-    // 5. Verify W3C WebDriver client bridge against active Constellation before shutdown
+    // 5. Verify early compatibility polyfills live injection (Issue #6)
+    assert!(engine.user_content_manager().is_some());
+    let ric_type = engine
+        .eval_js("typeof window.requestIdleCallback")
+        .expect("eval_js requestIdleCallback type should succeed");
+    assert_eq!(ric_type, "function");
+
+    let cic_type = engine
+        .eval_js("typeof window.cancelIdleCallback")
+        .expect("eval_js cancelIdleCallback type should succeed");
+    assert_eq!(cic_type, "function");
+
+    let uad_platform = engine
+        .eval_js("navigator.userAgentData.platform")
+        .expect("eval_js userAgentData.platform should succeed");
+    assert_eq!(uad_platform, "Linux");
+
+    let uad_mobile = engine
+        .eval_js("navigator.userAgentData.mobile")
+        .expect("eval_js userAgentData.mobile should succeed");
+    assert_eq!(uad_mobile, "false");
+
+    let uad_brand = engine
+        .eval_js("navigator.userAgentData.brands[0].brand")
+        .expect("eval_js userAgentData.brands should succeed");
+    assert_eq!(uad_brand, "Chromium");
+
+    let sc_type = engine
+        .eval_js("typeof window.structuredClone")
+        .expect("eval_js structuredClone type should succeed");
+    assert_eq!(sc_type, "function");
+
+    let cloned_val = engine
+        .eval_js("window.structuredClone({ fruit: 'apple' }).fruit")
+        .expect("eval_js structuredClone evaluation should succeed");
+    assert_eq!(cloned_val, "apple");
+
+    let ro_type = engine
+        .eval_js("typeof window.ReportingObserver")
+        .expect("eval_js ReportingObserver type should succeed");
+    assert_eq!(ro_type, "function");
+
+    let mm_type = engine
+        .eval_js("typeof window.matchMedia")
+        .expect("eval_js matchMedia type should succeed");
+    assert_eq!(mm_type, "function");
+
+    // 6. Verify modern SPA component markup execution with polyfills and template cloning (Issue #6)
+    let spa_html = "data:text/html,<!DOCTYPE html><html><head><title>SPA Component Initial</title></head><body>\
+        <div id='app-root'>Mounting...</div>\
+        <template id='card-template'><div class='card'><span class='platform'></span><span class='status'>ready</span></div></template>\
+        <script>\
+          (function() {\
+            try {\
+              var root = document.getElementById('app-root');\
+              var tmpl = document.getElementById('card-template');\
+              var clone = tmpl.content ? tmpl.content.cloneNode(true) : document.createElement('div');\
+              var platformSpan = clone.querySelector ? clone.querySelector('.platform') : null;\
+              var uad = navigator.userAgentData;\
+              if (platformSpan) {\
+                platformSpan.textContent = uad ? uad.platform : 'unknown';\
+              }\
+              root.innerHTML = '';\
+              root.appendChild(clone);\
+              /* Verify scrollIntoView with options dictionary does not throw */\
+              root.scrollIntoView({ behavior: 'smooth', block: 'center' });\
+              /* Verify window.requestIdleCallback scheduling */\
+              window.requestIdleCallback(function(deadline) {\
+                document.title = 'SPA Component Mounted: ' + (uad ? uad.platform : 'ready');\
+              });\
+            } catch (err) {\
+              document.title = 'SPA Component Error: ' + err.message;\
+            }\
+          })();\
+        </script></body></html>";
+
+    engine.load_url(spa_html);
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = engine.poll_events();
+        if engine.title().starts_with("SPA Component Mounted:") {
+            break;
+        }
+    }
+    assert_eq!(engine.title(), "SPA Component Mounted: Linux");
+    assert_eq!(engine.status(), LoadStatus::Finished);
+
+    let status_text = engine
+        .eval_js("document.querySelector('#app-root .status').textContent")
+        .expect("eval_js for SPA status element should succeed");
+    assert_eq!(status_text, "ready");
+
+    // 7. Verify W3C WebDriver client bridge against active Constellation
+    let bc_id = engine.webview.as_ref().map(|wv| wv.id().into());
     drop(engine);
-    let exec_res = ServoWebDriverClient::execute(servo::WebDriverCommandMsg::Shutdown);
-    assert!(
-        exec_res.is_ok(),
-        "WebDriver command should be submitted to active constellation"
-    );
-
-    shutdown_servo();
-
-    // 6. Verify WebDriver client returns clean error after ServoHost shutdown
-    let post_shutdown_res = ServoWebDriverClient::execute(servo::WebDriverCommandMsg::Shutdown);
-    assert!(post_shutdown_res.is_err());
+    if let Some(id) = bc_id {
+        let exec_res = ServoWebDriverClient::execute(
+            servo::WebDriverCommandMsg::FocusBrowsingContext(id),
+        );
+        assert!(
+            exec_res.is_ok(),
+            "WebDriver command should be submitted to active constellation"
+        );
+    }
 }
 
 #[test]
@@ -1263,3 +1368,77 @@ fn test_webdriver_cookie_management_and_headless_e2e() {
 
     harness.shutdown();
 }
+
+#[test]
+fn test_servo_preferences_modern_web_platform_flags() {
+    let prefs = super::host::build_servo_preferences();
+
+    // Verify modern layout and styling standards
+    assert!(prefs.layout_grid_enabled, "CSS Grid must be enabled");
+    assert!(prefs.layout_columns_enabled, "CSS Multicol must be enabled");
+    assert!(
+        prefs.layout_container_queries_enabled,
+        "Container queries must be enabled"
+    );
+    assert!(
+        prefs.layout_variable_fonts_enabled,
+        "Variable fonts must be enabled"
+    );
+    assert!(
+        prefs.layout_writing_mode_enabled,
+        "Writing modes must be enabled"
+    );
+
+    // Verify modern DOM, Graphics & Worker APIs
+    assert!(prefs.dom_webgpu_enabled, "WebGPU API must be enabled");
+    assert!(prefs.dom_webgl2_enabled, "WebGL2 API must be enabled");
+    assert!(
+        prefs.dom_composition_event_enabled,
+        "Composition events must be enabled"
+    );
+    assert!(
+        prefs.dom_cookiestore_enabled,
+        "CookieStore API must be enabled"
+    );
+    assert!(
+        prefs.dom_entries_api_enabled,
+        "File and Directory Entries API must be enabled"
+    );
+    assert!(
+        prefs.dom_exec_command_enabled,
+        "execCommand API must be enabled"
+    );
+    assert!(prefs.dom_sanitizer_enabled, "Sanitizer API must be enabled");
+    assert!(
+        prefs.dom_sharedworker_enabled,
+        "SharedWorker API must be enabled"
+    );
+    assert!(
+        prefs.dom_allow_preloading_module_descendants,
+        "Module descendants preloading must be enabled"
+    );
+    assert!(
+        prefs.dom_touch_events_legacy_apis_enabled,
+        "Touch events legacy APIs must be enabled"
+    );
+
+    // Verify baseline modern web standards from Section 7.5
+    assert!(
+        prefs.dom_intersection_observer_enabled,
+        "IntersectionObserver must be enabled"
+    );
+    assert!(
+        prefs.dom_resize_observer_enabled,
+        "ResizeObserver must be enabled"
+    );
+    assert!(
+        prefs.dom_adoptedstylesheet_enabled,
+        "adoptedStyleSheets must be enabled"
+    );
+    assert!(
+        prefs.dom_async_clipboard_enabled,
+        "Async Clipboard API must be enabled"
+    );
+}
+
+

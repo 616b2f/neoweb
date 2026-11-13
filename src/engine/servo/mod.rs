@@ -5,6 +5,7 @@ pub mod delegate;
 pub mod engine;
 pub mod hints;
 pub mod host;
+pub mod polyfills;
 pub mod search;
 pub mod webdriver;
 
@@ -17,6 +18,7 @@ pub use engine::{ServoEngine, ServoWebPage};
 pub use host::{
     ServoEventLoopWaker, ServoHost, register_servo_waker, set_process_mode, shutdown_servo,
 };
+pub use polyfills::{COMPAT_POLYFILL_SCRIPT, default_compat_script, default_compat_user_script};
 pub use webdriver::{
     DEFAULT_REMOTE_DEBUGGING_PORT, DEFAULT_WEBDRIVER_PORT, ELEMENT_KEY, ServoWebDriverClient,
     WebDriverAppRequest, WebDriverBiDiClient, WebDriverBridgeMessage, WebDriverCookie,

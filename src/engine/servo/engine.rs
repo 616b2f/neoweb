@@ -20,8 +20,8 @@ use scraper::{Html, Selector};
 use servo::{
     CSSPixel, Code, DeviceIntPoint, DeviceIntRect, EmbedderControlId, InputEvent, JSValue, Key,
     KeyState, KeyboardEvent, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseMoveEvent, NamedKey, Scroll, SimpleDialog, WebView, WebViewBuilder, WebViewPoint,
-    WebViewVector, WheelDelta, WheelEvent, WheelMode,
+    MouseMoveEvent, NamedKey, Scroll, SimpleDialog, UserContentManager, WebView, WebViewBuilder,
+    WebViewPoint, WebViewVector, WheelDelta, WheelEvent, WheelMode,
 };
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,15 +75,15 @@ static FONT_DB: std::sync::LazyLock<Arc<resvg::usvg::fontdb::Database>> =
 /// - Handles dynamic viewport resizing, vertical scrolling (`j`/`k`), and forwards resize events
 /// - Bridges DOM events and link hinting via SpiderMonkey `eval_js`
 pub struct ServoEngine {
-    uri: String,
+    pub(crate) uri: String,
     title: String,
     favicon: Option<Favicon>,
     status: LoadStatus,
     progress: f32,
     scroll_y: f32,
     zoom: f32,
-    history: Vec<NavigationEntry>,
-    current_index: usize,
+    pub(crate) history: Vec<NavigationEntry>,
+    pub(crate) current_index: usize,
     is_traversing_history: bool,
     pub(crate) pending_traversal: Option<servo::TraversalId>,
     width: u32,
@@ -99,7 +99,8 @@ pub struct ServoEngine {
     current_page: Option<ServoWebPage>,
     pending_page: Arc<Mutex<Option<ServoWebPage>>>,
     is_about_page: bool,
-    webview: Option<WebView>,
+    pub(crate) webview: Option<WebView>,
+    pub(crate) user_content_manager: Option<Rc<UserContentManager>>,
     needs_paint: Arc<AtomicBool>,
     pub(crate) tab_state: Arc<Mutex<ServoTabState>>,
 }
@@ -136,12 +137,32 @@ impl ServoEngine {
             pending_page: Arc::new(Mutex::new(None)),
             is_about_page: true,
             webview: None,
+            user_content_manager: None,
             needs_paint: Arc::new(AtomicBool::new(false)),
             tab_state: Arc::new(Mutex::new(ServoTabState::default())),
         };
 
         engine.load_url(initial_uri);
         engine
+    }
+
+    /// Ensures that a `UserContentManager` instance is initialized with default compat polyfills and returns it.
+    pub fn ensure_user_content_manager(&mut self) -> Result<Rc<UserContentManager>, String> {
+        if let Some(ref ucm) = self.user_content_manager {
+            return Ok(ucm.clone());
+        }
+        let ucm = ServoHost::with_or_init(self.width, self.height, |host| {
+            let manager = Rc::new(UserContentManager::new(&host.servo));
+            manager.add_script(crate::engine::servo::polyfills::default_compat_user_script());
+            manager
+        })?;
+        self.user_content_manager = Some(ucm.clone());
+        Ok(ucm)
+    }
+
+    /// Returns the active `UserContentManager` associated with this engine, if initialized.
+    pub fn user_content_manager(&self) -> Option<Rc<UserContentManager>> {
+        self.user_content_manager.clone()
     }
 
     fn ensure_webview(&mut self, initial_url: Option<url::Url>) -> Result<(), String> {
@@ -152,11 +173,13 @@ impl ServoEngine {
             ));
             let initial_url_clone = initial_url.clone();
             let psize = dpi::PhysicalSize::new(self.width.max(100), self.height.max(100));
+            let ucm = self.ensure_user_content_manager()?;
             let webview_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ServoHost::with_or_init(self.width, self.height, |host| {
                     let mut builder =
                         WebViewBuilder::new(&host.servo, host.rendering_context.clone())
-                            .delegate(delegate);
+                            .delegate(delegate)
+                            .user_content_manager(ucm);
                     if let Some(url) = initial_url_clone {
                         builder = builder.url(url);
                     }

@@ -56,6 +56,32 @@ unsafe impl Send for ServoHost {}
 unsafe impl Sync for ServoHost {}
 
 static SERVO_HOST: std::sync::Mutex<Option<ServoHost>> = std::sync::Mutex::new(None);
+static ATEXIT_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn servo_on_exit_cleanup(status: std::ffi::c_int, _arg: *mut std::ffi::c_void) {
+    unsafe extern "C" {
+        fn fflush(stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+        fn _exit(status: std::ffi::c_int) -> !;
+    }
+    unsafe {
+        fflush(std::ptr::null_mut());
+        _exit(status);
+    }
+}
+
+fn register_atexit_cleanup() {
+    if !ATEXIT_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        unsafe extern "C" {
+            fn on_exit(
+                f: extern "C" fn(std::ffi::c_int, *mut std::ffi::c_void),
+                arg: *mut std::ffi::c_void,
+            ) -> std::ffi::c_int;
+        }
+        unsafe {
+            on_exit(servo_on_exit_cleanup, std::ptr::null_mut());
+        }
+    }
+}
 
 /// Returns the optimal number of layout & content worker threads based on hardware concurrency.
 pub fn optimal_thread_workers() -> usize {
@@ -68,7 +94,7 @@ pub fn optimal_thread_workers() -> usize {
 pub fn build_servo_preferences() -> Preferences {
     let workers = optimal_thread_workers();
     Preferences {
-        // Modern Web APIs & Standards (Section 7.5)
+        // Modern Web APIs & Standards (Section 7.5 & Issue #6)
         dom_intersection_observer_enabled: true,
         dom_resize_observer_enabled: true,
         dom_adoptedstylesheet_enabled: true,
@@ -81,6 +107,23 @@ pub fn build_servo_preferences() -> Preferences {
         dom_servoparser_async_html_tokenizer_enabled: true,
         dom_offscreen_canvas_enabled: true,
         dom_allow_scripts_to_close_windows: true,
+
+        // Experimental & Modern Web Platform Flags (Issue #6)
+        layout_grid_enabled: true,
+        layout_columns_enabled: true,
+        layout_container_queries_enabled: true,
+        layout_variable_fonts_enabled: true,
+        layout_writing_mode_enabled: true,
+        dom_webgpu_enabled: true,
+        dom_webgl2_enabled: true,
+        dom_composition_event_enabled: true,
+        dom_cookiestore_enabled: true,
+        dom_entries_api_enabled: true,
+        dom_exec_command_enabled: true,
+        dom_sanitizer_enabled: true,
+        dom_sharedworker_enabled: true,
+        dom_allow_preloading_module_descendants: true,
+        dom_touch_events_legacy_apis_enabled: true,
 
         // Concurrency & Thread Pool Management (Section 7.2)
         thread_pool_workers_max: workers as u64,
@@ -183,6 +226,7 @@ impl ServoHost {
             };
 
             *guard = Some(host);
+            register_atexit_cleanup();
         }
         let host = guard.as_mut().unwrap();
         Ok(f(host))
@@ -243,6 +287,7 @@ impl ServoHost {
             };
 
             *guard = Some(host);
+            register_atexit_cleanup();
         }
         let host = guard.as_mut().unwrap();
         Ok(f(host))
