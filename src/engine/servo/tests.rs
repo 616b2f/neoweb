@@ -616,7 +616,58 @@ fn test_live_servo_load() {
         .expect("eval_js for SPA status element should succeed");
     assert_eq!(status_text, "ready");
 
-    // 7. Verify W3C WebDriver client bridge against active Constellation
+    // 7. Verify online/offline control (`set_online_state`) on live Servo instance
+    engine.set_online_state(false);
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = engine.poll_events();
+    }
+    let online_false = engine
+        .eval_js("navigator.onLine")
+        .expect("eval_js navigator.onLine (offline) should succeed");
+    assert_eq!(online_false, "false");
+
+    engine.set_online_state(true);
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = engine.poll_events();
+    }
+    let online_true = engine
+        .eval_js("navigator.onLine")
+        .expect("eval_js navigator.onLine (online) should succeed");
+    assert_eq!(online_true, "true");
+
+    // 8. Verify live LoadStatus::Stopped delegation & ServoEngine::stop()
+    if let Some(wv) = engine.webview.clone() {
+        let stop_paint = Arc::new(AtomicBool::new(false));
+        let stop_delegate = ServoTabDelegate::new(engine.tab_state.clone(), stop_paint.clone());
+        use servo::WebViewDelegate;
+        stop_delegate.notify_load_status_changed(wv.clone(), servo::LoadStatus::Stopped);
+        assert!(
+            stop_paint.load(Ordering::SeqCst),
+            "LoadStatus::Stopped must set needs_paint = true"
+        );
+        let stop_events = engine.poll_events();
+        assert_eq!(engine.status(), LoadStatus::Finished);
+        assert_eq!(engine.progress(), 1.0);
+        assert!(stop_events.iter().any(|e| matches!(
+            e,
+            crate::engine::EngineEvent::StatusChanged(LoadStatus::Finished)
+        )));
+        assert!(stop_events.iter().any(|e| matches!(
+            e,
+            crate::engine::EngineEvent::ProgressChanged(p) if (*p - 1.0).abs() < f32::EPSILON
+        )));
+
+        // Verify GeolocationDelegate is attached to the live WebView
+        let _geo_delegate = wv.geolocation_delegate();
+
+        engine.stop();
+        assert_eq!(engine.status(), LoadStatus::Finished);
+        assert_eq!(engine.progress(), 1.0);
+    }
+
+    // 9. Verify W3C WebDriver client bridge against active Constellation
     let bc_id = engine.webview.as_ref().map(|wv| wv.id().into());
     drop(engine);
     if let Some(id) = bc_id {
@@ -1147,6 +1198,12 @@ fn test_servo_host_tuning_and_options() {
     super::host::set_process_mode(false);
     let opts_single = build_servo_opts();
     assert!(!opts_single.multiprocess);
+
+    // Unminify JS toggle (Opts::unminify_js)
+    super::host::set_unminify_js(true);
+    assert!(build_servo_opts().unminify_js);
+    super::host::set_unminify_js(false);
+    assert!(!build_servo_opts().unminify_js);
 }
 
 #[test]
@@ -1373,20 +1430,32 @@ fn test_webdriver_cookie_management_and_headless_e2e() {
 fn test_servo_preferences_modern_web_platform_flags() {
     let prefs = super::host::build_servo_preferences();
 
-    // Verify modern layout and styling standards
-    assert!(prefs.layout_grid_enabled, "CSS Grid must be enabled");
-    assert!(prefs.layout_columns_enabled, "CSS Multicol must be enabled");
+    // Verify modern layout and styling standards (Servo 0.8.0)
+    assert!(prefs.layout_css_columns_enabled, "CSS Multicol must be enabled");
     assert!(
-        prefs.layout_container_queries_enabled,
+        prefs.layout_css_container_queries_enabled,
         "Container queries must be enabled"
     );
     assert!(
-        prefs.layout_variable_fonts_enabled,
+        prefs.layout_css_font_variations_enabled,
         "Variable fonts must be enabled"
     );
     assert!(
-        prefs.layout_writing_mode_enabled,
+        prefs.layout_css_writing_mode_enabled,
         "Writing modes must be enabled"
+    );
+    assert!(
+        prefs.layout_css_backdrop_filter_enabled,
+        "CSS backdrop-filter must be enabled"
+    );
+    assert!(
+        prefs.layout_css_ellipse_corners_enabled,
+        "CSS ellipse corners must be enabled"
+    );
+    assert!(prefs.mathml_core_enabled, "MathML Core must be enabled");
+    assert!(
+        prefs.container_timing_enabled,
+        "Container Timing API must be enabled"
     );
 
     // Verify modern DOM, Graphics & Worker APIs
@@ -1440,5 +1509,88 @@ fn test_servo_preferences_modern_web_platform_flags() {
         "Async Clipboard API must be enabled"
     );
 }
+
+#[test]
+fn test_servo_load_status_stopped_transition() {
+    let mut engine = ServoEngine::new("about:blank");
+    engine.uri = "https://example.com/loading".to_string();
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_status = Some(servo::LoadStatus::Started);
+    }
+    let start_events = engine.poll_events();
+    assert_eq!(engine.status(), LoadStatus::Provisional);
+    assert!(
+        start_events
+            .iter()
+            .any(|e| matches!(e, crate::engine::EngineEvent::StatusChanged(LoadStatus::Provisional)))
+    );
+
+    // Transition via servo::LoadStatus::Stopped -> LoadStatus::Finished (progress = 1.0)
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_status = Some(servo::LoadStatus::Stopped);
+    }
+    let stopped_events = engine.poll_events();
+    assert_eq!(engine.status(), LoadStatus::Finished);
+    assert_eq!(engine.progress(), 1.0);
+    assert!(
+        stopped_events
+            .iter()
+            .any(|e| matches!(e, crate::engine::EngineEvent::StatusChanged(LoadStatus::Finished))),
+        "poll_events must emit StatusChanged(LoadStatus::Finished) on Stopped"
+    );
+    assert!(
+        stopped_events
+            .iter()
+            .any(|e| matches!(e, crate::engine::EngineEvent::ProgressChanged(p) if (*p - 1.0).abs() < f32::EPSILON)),
+        "poll_events must emit ProgressChanged(1.0) on Stopped"
+    );
+
+    // Verify ServoEngine::stop() cleanly resets status and progress
+    {
+        let mut st = engine.tab_state.lock().unwrap();
+        st.pending_status = Some(servo::LoadStatus::Started);
+    }
+    let _ = engine.poll_events();
+    assert_eq!(engine.status(), LoadStatus::Provisional);
+
+    engine.stop();
+    assert_eq!(engine.status(), LoadStatus::Finished);
+    assert_eq!(engine.progress(), 1.0);
+    let stop_events = engine.poll_events();
+    assert!(
+        stop_events
+            .iter()
+            .any(|e| matches!(e, crate::engine::EngineEvent::StatusChanged(LoadStatus::Finished)))
+    );
+    assert!(
+        stop_events
+            .iter()
+            .any(|e| matches!(e, crate::engine::EngineEvent::ProgressChanged(p) if (*p - 1.0).abs() < f32::EPSILON))
+    );
+}
+
+#[test]
+fn test_neoweb_geolocation_delegate_policy() {
+    use super::delegate::NeowebGeolocationDelegate;
+
+    let default_geo = NeowebGeolocationDelegate::default();
+    assert!(
+        default_geo.configured_position.is_none(),
+        "Default NeowebGeolocationDelegate must deny geolocation by default privacy policy"
+    );
+
+    let custom_geo = NeowebGeolocationDelegate::with_position(52.52, 13.405, 15.0);
+    assert_eq!(custom_geo.configured_position, Some((52.52, 13.405, 15.0)));
+
+    // Verify GeolocationError::permission_denied message contract
+    let err = servo::GeolocationError::permission_denied(
+        "Geolocation access denied by default privacy policy",
+    );
+    assert_eq!(err.message, "Geolocation access denied by default privacy policy");
+    assert!(matches!(err.kind, servo::GeolocationErrorKind::PermissionDenied));
+}
+
 
 

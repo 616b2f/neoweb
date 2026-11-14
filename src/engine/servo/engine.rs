@@ -1,6 +1,6 @@
 //! ServoEngine implementation of WebEngine trait embedding Servo constellation pipeline.
 
-use super::delegate::{ServoTabDelegate, ServoTabState};
+use super::delegate::{NeowebGeolocationDelegate, ServoTabDelegate, ServoTabState};
 use super::hints::{
     HINT_CLEANUP_SCRIPT, HINT_EXTRACTION_SCRIPT, HintJson, generate_hint_filter_script,
     generate_hint_keys,
@@ -165,6 +165,15 @@ impl ServoEngine {
         self.user_content_manager.clone()
     }
 
+    /// Configures Servo's network online/offline state (`navigator.onLine`).
+    pub fn set_online_state(&self, online: bool) {
+        if let Err(e) = ServoHost::with_or_init(self.width, self.height, |host| {
+            host.servo.network_manager().set_online_state(online);
+        }) {
+            warn!("Failed to set Servo network online state ({online}): {e}");
+        }
+    }
+
     fn ensure_webview(&mut self, initial_url: Option<url::Url>) -> Result<(), String> {
         if self.webview.is_none() {
             let delegate = Rc::new(ServoTabDelegate::new(
@@ -179,6 +188,7 @@ impl ServoEngine {
                     let mut builder =
                         WebViewBuilder::new(&host.servo, host.rendering_context.clone())
                             .delegate(delegate)
+                            .geolocation_delegate(Rc::new(NeowebGeolocationDelegate::default()))
                             .user_content_manager(ucm);
                     if let Some(url) = initial_url_clone {
                         builder = builder.url(url);
@@ -1231,8 +1241,10 @@ impl WebEngine for ServoEngine {
 
     fn stop(&mut self) {
         self.status = LoadStatus::Finished;
+        self.progress = 1.0;
         self.events
             .push(EngineEvent::StatusChanged(LoadStatus::Finished));
+        self.events.push(EngineEvent::ProgressChanged(1.0));
     }
 
     fn scroll_by(&mut self, dx: f32, dy: f32) {
@@ -2101,7 +2113,9 @@ impl WebEngine for ServoEngine {
                 let mapped = match status {
                     servo::LoadStatus::Started => LoadStatus::Provisional,
                     servo::LoadStatus::HeadParsed => LoadStatus::Committed,
-                    servo::LoadStatus::Complete => LoadStatus::Finished,
+                    servo::LoadStatus::Complete | servo::LoadStatus::Stopped => {
+                        LoadStatus::Finished
+                    }
                 };
                 self.status = mapped;
                 self.events.push(EngineEvent::StatusChanged(mapped));

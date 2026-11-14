@@ -24,6 +24,7 @@ pub enum DampenLogLevel {
     Error,
     Trace,
     Dir,
+    Table,
 }
 
 impl From<ConsoleLogLevel> for DampenLogLevel {
@@ -36,6 +37,7 @@ impl From<ConsoleLogLevel> for DampenLogLevel {
             ConsoleLogLevel::Error => DampenLogLevel::Error,
             ConsoleLogLevel::Trace => DampenLogLevel::Trace,
             ConsoleLogLevel::Dir => DampenLogLevel::Dir,
+            ConsoleLogLevel::Table => DampenLogLevel::Table,
         }
     }
 }
@@ -51,6 +53,7 @@ impl PartialEq<ConsoleLogLevel> for DampenLogLevel {
                 | (DampenLogLevel::Error, ConsoleLogLevel::Error)
                 | (DampenLogLevel::Trace, ConsoleLogLevel::Trace)
                 | (DampenLogLevel::Dir, ConsoleLogLevel::Dir)
+                | (DampenLogLevel::Table, ConsoleLogLevel::Table)
         )
     }
 }
@@ -370,7 +373,7 @@ impl JsLogDampener {
         match level {
             DampenLogLevel::Error => tracing::error!("{}", message),
             DampenLogLevel::Warn => tracing::warn!("{}", message),
-            DampenLogLevel::Info | DampenLogLevel::Log | DampenLogLevel::Dir => {
+            DampenLogLevel::Info | DampenLogLevel::Log | DampenLogLevel::Dir | DampenLogLevel::Table => {
                 tracing::info!("{}", message)
             }
             DampenLogLevel::Debug => tracing::debug!("{}", message),

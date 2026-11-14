@@ -234,6 +234,13 @@ pub fn run_with_args(mut args: CliArgs) -> iced::Result {
     // Multiprocess content isolation is enabled by default unless --single-process is requested
     engine::servo::set_process_mode(!args.single_process);
 
+    let env_unminify = std::env::var("NEOWEB_UNMINIFY_JS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if env_unminify || args.remote_debugging_port.is_some() {
+        engine::servo::set_unminify_js(true);
+    }
+
     let has_display =
         std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
     if args.headless || (!has_display && args.remote_debugging_port.is_some()) {

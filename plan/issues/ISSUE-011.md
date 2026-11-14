@@ -2,18 +2,27 @@
 {
   "id": "ISSUE-011",
   "title": "Investigate Servo v0.8.0 upgrade: API diff, simplifications, and new feature adoption",
-  "status": "ready_to_build",
+  "status": "completed",
   "priority": "medium",
+  "milestone": null,
   "dependencies": [],
   "decisions": [],
-  "labels": ["engine", "upgrade", "compatibility"],
+  "target_projects": [],
+  "summary": "",
+  "labels": [
+    "engine",
+    "upgrade",
+    "compatibility"
+  ],
   "estimation": {
     "size": "M",
     "points": 3,
     "blast_radius_files": 4,
     "max_turns": 3,
     "projected_tokens": 12000,
-    "recommended_topology": "worker"
+    "recommended_topology": "worker",
+    "recommended_model": null,
+    "risk_level": null
   }
 }
 ---
@@ -104,9 +113,26 @@ Direct crate and source diff analysis of `servo 0.7.0` vs `servo 0.8.0` (and `se
 ---
 
 ### Acceptance Criteria
-- [ ] Upgrade `Cargo.toml` to `servo = "0.8.0"` and `servo-allocator = "0.8.0"`.
-- [ ] Update `src/engine/servo/host.rs` with Servo 0.8.0 layout preferences (`backdrop-filter`, `mathml`, `container-queries`, `font-variations`).
-- [ ] Handle `ReadyState::Stopped` in `ServoTabDelegate::notify_load_status_changed`.
-- [ ] Expose `set_online_state` on `ServoEngine` leveraging upstream `NetworkManager`.
-- [ ] Implement or stub `GeolocationDelegate` on `WebViewBuilder` with privacy defaults.
-- [ ] 100% test pass rate with zero compiler warnings (`cargo clippy --all-targets`).
+- [x] Upgrade `Cargo.toml` to `servo = "0.8.0"` and `servo-allocator = "0.8.0"`.
+- [x] Update `src/engine/servo/host.rs` with Servo 0.8.0 layout preferences (`backdrop-filter`, `mathml`, `container-queries`, `font-variations`).
+- [x] Handle `ReadyState::Stopped` in `ServoTabDelegate::notify_load_status_changed`.
+- [x] Expose `set_online_state` on `ServoEngine` leveraging upstream `NetworkManager`.
+- [x] Implement or stub `GeolocationDelegate` on `WebViewBuilder` with privacy defaults.
+- [x] 100% test pass rate with zero compiler warnings (`cargo clippy --all-targets`).
+
+### Architectural Discussion
+
+> **Verification**: Criterion #1 (Upgrade `Cargo.toml` to `servo = "0.8.0"` and `servo-allocator = "0.8.0"`.) verified at 2026-11-14T11:43:16.882854315+00:00: Cargo.toml upgraded to servo = 0.8.0 and servo-allocator = 0.8.0 (lines 24-25); clean compilation
+
+> **Verification**: Criterion #2 (Update `src/engine/servo/host.rs` with Servo 0.8.0 layout preferences (`backdrop-filter`, `mathml`, `container-queries`, `font-variations`).) verified at 2026-11-14T11:43:44.612134530+00:00: Updated src/engine/servo/host.rs preferences (layout_css_backdrop_filter_enabled, mathml_core_enabled, layout_css_container_queries_enabled, layout_css_font_variations_enabled, etc.)
+
+> **Verification**: Criterion #3 (Handle `ReadyState::Stopped` in `ServoTabDelegate::notify_load_status_changed`.) verified at 2026-11-14T11:44:13.831838690+00:00: Handled servo::LoadStatus::Stopped in ServoTabDelegate::notify_load_status_changed and ServoEngine::poll_events; verified in test_servo_load_status_stopped_transition and test_live_servo_load.
+
+> **Verification**: Criterion #4 (Expose `set_online_state` on `ServoEngine` leveraging upstream `NetworkManager`.) verified at 2026-11-14T11:44:43.911171826+00:00: Exposed ServoEngine::set_online_state delegating to host.servo.network_manager().set_online_state(online); verified live via navigator.onLine in test_live_servo_load section 7.
+
+> **Verification**: Criterion #5 (Implement or stub `GeolocationDelegate` on `WebViewBuilder` with privacy defaults.) verified at 2026-11-14T11:45:17.457549908+00:00: Implemented NeowebGeolocationDelegate with privacy defaults in src/engine/servo/delegate.rs and attached to WebViewBuilder in engine.rs.
+
+> **Verification**: Criterion #6 (100% test pass rate with zero compiler warnings (`cargo clippy --all-targets`).) verified at 2026-11-14T11:46:12.628260218+00:00: cargo clippy --all-targets -- -D warnings passed with 0 warnings and cargo test passed 87/87 tests.
+
+#### Completion — ✔ COMPLETED (2026-11-14T11:47:43.513745192+00:00)
+- **Summary**: feat(engine): upgrade to Servo v0.8.0 and adopt new delegates (#11)

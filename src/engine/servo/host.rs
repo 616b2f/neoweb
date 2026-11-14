@@ -108,12 +108,15 @@ pub fn build_servo_preferences() -> Preferences {
         dom_offscreen_canvas_enabled: true,
         dom_allow_scripts_to_close_windows: true,
 
-        // Experimental & Modern Web Platform Flags (Issue #6)
-        layout_grid_enabled: true,
-        layout_columns_enabled: true,
-        layout_container_queries_enabled: true,
-        layout_variable_fonts_enabled: true,
-        layout_writing_mode_enabled: true,
+        // Experimental & Modern Web Platform Flags (Issue #6 & Servo 0.8.0)
+        layout_css_columns_enabled: true,
+        layout_css_container_queries_enabled: true,
+        layout_css_font_variations_enabled: true,
+        layout_css_writing_mode_enabled: true,
+        layout_css_backdrop_filter_enabled: true,
+        layout_css_ellipse_corners_enabled: true,
+        mathml_core_enabled: true,
+        container_timing_enabled: true,
         dom_webgpu_enabled: true,
         dom_webgl2_enabled: true,
         dom_composition_event_enabled: true,
@@ -135,11 +138,20 @@ pub fn build_servo_preferences() -> Preferences {
 }
 
 static SERVO_MULTIPROCESS_MODE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(0);
+static SERVO_UNMINIFY_JS: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(0);
 
 /// Explicitly configure multiprocess mode (true = multiprocess, false = single-process).
 pub fn set_process_mode(multiprocess: bool) {
     SERVO_MULTIPROCESS_MODE.store(
         if multiprocess { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Explicitly configure JavaScript unminification in Servo (`Opts::unminify_js`).
+pub fn set_unminify_js(unminify: bool) {
+    SERVO_UNMINIFY_JS.store(
+        if unminify { 2 } else { 1 },
         std::sync::atomic::Ordering::Relaxed,
     );
 }
@@ -162,8 +174,18 @@ pub fn build_servo_opts() -> Opts {
         }
     };
 
+    let unminify_mode = SERVO_UNMINIFY_JS.load(std::sync::atomic::Ordering::Relaxed);
+    let unminify_js = match unminify_mode {
+        1 => false,
+        2 => true,
+        _ => std::env::var("NEOWEB_UNMINIFY_JS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+    };
+
     Opts {
         multiprocess,
+        unminify_js,
         background_hang_monitor: true,
         sandbox: false,
         hard_fail: false,

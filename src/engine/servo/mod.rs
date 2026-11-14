@@ -13,10 +13,11 @@ pub mod webdriver;
 mod tests;
 
 pub use dampening::{JsLogDampener, SharedJsLogDampener};
-pub use delegate::{ServoTabDelegate, ServoTabState};
+pub use delegate::{NeowebGeolocationDelegate, ServoTabDelegate, ServoTabState};
 pub use engine::{ServoEngine, ServoWebPage};
 pub use host::{
-    ServoEventLoopWaker, ServoHost, register_servo_waker, set_process_mode, shutdown_servo,
+    ServoEventLoopWaker, ServoHost, register_servo_waker, set_process_mode, set_unminify_js,
+    shutdown_servo,
 };
 pub use polyfills::{COMPAT_POLYFILL_SCRIPT, default_compat_script, default_compat_user_script};
 pub use webdriver::{

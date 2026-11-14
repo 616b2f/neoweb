@@ -2,8 +2,9 @@
 
 use crate::engine::servo::dampening::SharedJsLogDampener;
 use servo::{
-    EmbedderControl, EmbedderControlId, LoadStatus, NavigationRequest, SimpleDialog, WebView,
-    WebViewDelegate,
+    EmbedderControl, EmbedderControlId, GeolocationDelegate, GeolocationError,
+    GeolocationPositionData, GeolocationWatchId, LoadStatus, NavigationRequest, PositionRequest,
+    PositionWatch, SimpleDialog, WebView, WebViewDelegate,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,7 +74,7 @@ impl WebViewDelegate for ServoTabDelegate {
         if let Ok(mut state) = self.state.lock() {
             state.pending_status = Some(status);
         }
-        if status == LoadStatus::Complete {
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
             self.needs_paint.store(true, Ordering::SeqCst);
         }
     }
@@ -168,4 +169,44 @@ impl WebViewDelegate for ServoTabDelegate {
             dampener.log_console_message(level, &message);
         }
     }
+}
+
+/// Privacy-default geolocation delegate that denies access unless coordinates are explicitly configured.
+#[derive(Default, Debug, Clone)]
+pub struct NeowebGeolocationDelegate {
+    /// Optional user-configured coordinates `(latitude, longitude, accuracy_meters)`.
+    pub configured_position: Option<(f64, f64, f64)>,
+}
+
+impl NeowebGeolocationDelegate {
+    /// Creates a geolocation delegate reporting user-configured static coordinates.
+    pub fn with_position(latitude: f64, longitude: f64, accuracy: f64) -> Self {
+        Self {
+            configured_position: Some((latitude, longitude, accuracy)),
+        }
+    }
+}
+
+impl GeolocationDelegate for NeowebGeolocationDelegate {
+    fn request_position(&self, _webview: WebView, request: PositionRequest) {
+        if let Some((lat, lon, acc)) = self.configured_position {
+            request.success(GeolocationPositionData::new(lat, lon, acc));
+        } else {
+            request.failure(GeolocationError::permission_denied(
+                "Geolocation access denied by default privacy policy",
+            ));
+        }
+    }
+
+    fn start_watch(&self, _webview: WebView, watch: PositionWatch) {
+        if let Some((lat, lon, acc)) = self.configured_position {
+            watch.update(GeolocationPositionData::new(lat, lon, acc));
+        } else {
+            watch.error(GeolocationError::permission_denied(
+                "Geolocation access denied by default privacy policy",
+            ));
+        }
+    }
+
+    fn stop_watch(&self, _webview: WebView, _id: &GeolocationWatchId) {}
 }
