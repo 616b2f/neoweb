@@ -88,6 +88,7 @@ pub struct ServoEngine {
     pub(crate) pending_traversal: Option<servo::TraversalId>,
     width: u32,
     height: u32,
+    scale_factor: f32,
     frame: Option<RenderFrame>,
     events: Vec<EngineEvent>,
     pub(crate) hints: Vec<HintItem>,
@@ -125,6 +126,7 @@ impl ServoEngine {
             pending_traversal: None,
             width: 1280,
             height: 784,
+            scale_factor: 1.0,
             frame: None,
             events: Vec::new(),
             hints: Vec::new(),
@@ -146,12 +148,32 @@ impl ServoEngine {
         engine
     }
 
+    fn sanitize_scale_factor(scale: f32) -> f32 {
+        if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.5, 8.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Computes the physical device pixel dimensions from logical DIP dimensions and active `scale_factor`.
+    pub fn physical_size(&self) -> (u32, u32) {
+        let phys_w = (self.width.max(100) as f32 * self.scale_factor)
+            .round()
+            .max(100.0) as u32;
+        let phys_h = (self.height.max(100) as f32 * self.scale_factor)
+            .round()
+            .max(100.0) as u32;
+        (phys_w, phys_h)
+    }
+
     /// Ensures that a `UserContentManager` instance is initialized with default compat polyfills and returns it.
     pub fn ensure_user_content_manager(&mut self) -> Result<Rc<UserContentManager>, String> {
         if let Some(ref ucm) = self.user_content_manager {
             return Ok(ucm.clone());
         }
-        let ucm = ServoHost::with_or_init(self.width, self.height, |host| {
+        let (phys_w, phys_h) = self.physical_size();
+        let ucm = ServoHost::with_or_init(phys_w, phys_h, |host| {
             let manager = Rc::new(UserContentManager::new(&host.servo));
             manager.add_script(crate::engine::servo::polyfills::default_compat_user_script());
             manager
@@ -167,7 +189,8 @@ impl ServoEngine {
 
     /// Configures Servo's network online/offline state (`navigator.onLine`).
     pub fn set_online_state(&self, online: bool) {
-        if let Err(e) = ServoHost::with_or_init(self.width, self.height, |host| {
+        let (phys_w, phys_h) = self.physical_size();
+        if let Err(e) = ServoHost::with_or_init(phys_w, phys_h, |host| {
             host.servo.network_manager().set_online_state(online);
         }) {
             warn!("Failed to set Servo network online state ({online}): {e}");
@@ -181,19 +204,23 @@ impl ServoEngine {
                 self.needs_paint.clone(),
             ));
             let initial_url_clone = initial_url.clone();
-            let psize = dpi::PhysicalSize::new(self.width.max(100), self.height.max(100));
+            let (phys_w, phys_h) = self.physical_size();
+            let psize = dpi::PhysicalSize::new(phys_w, phys_h);
+            let scale = euclid::Scale::new(self.scale_factor);
             let ucm = self.ensure_user_content_manager()?;
             let webview_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ServoHost::with_or_init(self.width, self.height, |host| {
+                ServoHost::with_or_init(phys_w, phys_h, |host| {
                     let mut builder =
                         WebViewBuilder::new(&host.servo, host.rendering_context.clone())
                             .delegate(delegate)
                             .geolocation_delegate(Rc::new(NeowebGeolocationDelegate::default()))
+                            .hidpi_scale_factor(scale)
                             .user_content_manager(ucm);
                     if let Some(url) = initial_url_clone {
                         builder = builder.url(url);
                     }
                     let wv = builder.build();
+                    wv.set_hidpi_scale_factor(scale);
                     wv.resize(psize);
                     wv
                 })
@@ -404,10 +431,11 @@ impl ServoEngine {
             }
         };
 
-        if let Some(rgba) = Self::render_svg_to_rgba(svg.as_bytes(), w, h) {
+        let (phys_w, phys_h) = self.physical_size();
+        if let Some(rgba) = Self::render_svg_to_rgba(svg.as_bytes(), phys_w, phys_h) {
             self.frame = Some(RenderFrame {
-                width: w,
-                height: h,
+                width: phys_w,
+                height: phys_h,
                 rgba_data: Arc::new(rgba),
             });
             self.events.push(EngineEvent::ContentUpdated);
@@ -1742,19 +1770,43 @@ impl WebEngine for ServoEngine {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        if self.width != width || self.height != height {
-            self.width = width.max(100);
-            self.height = height.max(100);
-            if self.is_about_page {
+        let new_w = width.max(100);
+        let new_h = height.max(100);
+        if self.width != new_w || self.height != new_h {
+            self.width = new_w;
+            self.height = new_h;
+            if self.is_about_page || self.current_page.is_some() {
                 self.setup_hints_for_page();
                 self.update_offscreen_frame();
             }
             if let Some(wv) = &self.webview {
-                let psize = dpi::PhysicalSize::new(self.width, self.height);
-                wv.resize(psize);
+                let (phys_w, phys_h) = self.physical_size();
+                wv.set_hidpi_scale_factor(euclid::Scale::new(self.scale_factor));
+                wv.resize(dpi::PhysicalSize::new(phys_w, phys_h));
                 self.needs_paint.store(true, Ordering::SeqCst);
             }
         }
+    }
+
+    fn set_scale_factor(&mut self, scale_factor: f32) {
+        let normalized = Self::sanitize_scale_factor(scale_factor);
+        if (normalized - self.scale_factor).abs() <= f32::EPSILON {
+            return;
+        }
+        self.scale_factor = normalized;
+        if self.is_about_page || self.current_page.is_some() {
+            self.update_offscreen_frame();
+        }
+        if let Some(wv) = &self.webview {
+            let (phys_w, phys_h) = self.physical_size();
+            wv.set_hidpi_scale_factor(euclid::Scale::new(self.scale_factor));
+            wv.resize(dpi::PhysicalSize::new(phys_w, phys_h));
+            self.needs_paint.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn scale_factor(&self) -> f32 {
+        self.scale_factor
     }
 
     fn viewport_size(&self) -> (u32, u32) {
@@ -1767,8 +1819,27 @@ impl WebEngine for ServoEngine {
 
     fn activate(&mut self) {
         if let Some(wv) = &self.webview {
+            let (phys_w, phys_h) = self.physical_size();
+            let scale_changed =
+                (wv.hidpi_scale_factor().get() - self.scale_factor).abs() > f32::EPSILON;
+            let current_size = wv.size();
+            let size_changed = current_size.width.round() as u32 != phys_w
+                || current_size.height.round() as u32 != phys_h;
+            if scale_changed {
+                wv.set_hidpi_scale_factor(euclid::Scale::new(self.scale_factor));
+            }
+            if size_changed {
+                wv.resize(dpi::PhysicalSize::new(phys_w, phys_h));
+            }
             wv.show();
             wv.set_focused(true);
+            let frame_stale = self
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.width != phys_w || f.height != phys_h);
+            if scale_changed || size_changed || frame_stale {
+                self.needs_paint.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -2186,11 +2257,12 @@ impl WebEngine for ServoEngine {
                 && !self.is_about_page
                 && self.current_page.is_none());
         if should_paint && let Some(wv) = &self.webview {
+            let (phys_w, phys_h) = self.physical_size();
             let _ = ServoHost::with(|host| {
                 wv.paint();
                 let ctx_size = host.rendering_context.size();
-                let target_w = self.width.min(ctx_size.width);
-                let target_h = self.height.min(ctx_size.height);
+                let target_w = phys_w.min(ctx_size.width);
+                let target_h = phys_h.min(ctx_size.height);
                 let rect = DeviceIntRect::new(
                     DeviceIntPoint::new(0, 0),
                     DeviceIntPoint::new(target_w as i32, target_h as i32),

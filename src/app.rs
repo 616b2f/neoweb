@@ -25,6 +25,7 @@ pub enum Message {
     ClearNotification,
     LuaUiCallback(usize),
     ViewportBoundsChanged(iced::Rectangle),
+    ScaleFactorDetected(f32),
     Download(crate::download::DownloadEvent),
 }
 
@@ -38,6 +39,7 @@ pub struct NeowebApp {
     pub tick_count: usize,
     pub cursor_position: iced::Point,
     pub window_width: f32,
+    pub scale_factor: f32,
     pub viewport_bounds: iced::Rectangle,
     pub cookies: Vec<crate::engine::servo::WebDriverCookie>,
 }
@@ -105,6 +107,7 @@ impl NeowebApp {
             tick_count: 0,
             cursor_position: iced::Point::ORIGIN,
             window_width: 1280.0,
+            scale_factor: 1.0,
             viewport_bounds,
             cookies: Vec::new(),
         };
@@ -112,6 +115,23 @@ impl NeowebApp {
         let init_task = app.drain_lua_messages();
 
         (app, init_task)
+    }
+
+    fn sanitize_scale_factor(scale: f32) -> Option<f32> {
+        if scale.is_finite() && scale > 0.0 {
+            Some(scale.clamp(0.5, 8.0))
+        } else {
+            None
+        }
+    }
+
+    fn apply_scale_factor(&mut self, scale: f32) {
+        if let Some(valid) = Self::sanitize_scale_factor(scale)
+            && (valid - self.scale_factor).abs() > f32::EPSILON
+        {
+            self.scale_factor = valid;
+            self.tabs.set_scale_factor_all(valid);
+        }
     }
 
     pub fn title(&self) -> String {
@@ -144,6 +164,14 @@ impl NeowebApp {
                         ..
                     }) => {
                         return self.handle_key_event(key, modifiers, text.as_deref());
+                    }
+                    Event::Window(iced::window::Event::Opened { .. }) => {
+                        return iced::window::oldest()
+                            .and_then(iced::window::scale_factor)
+                            .map(Message::ScaleFactorDetected);
+                    }
+                    Event::Window(iced::window::Event::Rescaled(scale)) => {
+                        self.apply_scale_factor(scale);
                     }
                     Event::Window(iced::window::Event::Resized(size)) => {
                         self.window_width = size.width;
@@ -208,6 +236,11 @@ impl NeowebApp {
                 if cur_w != w || cur_h != h {
                     self.tabs.resize_all(w, h);
                 }
+                Task::none()
+            }
+
+            Message::ScaleFactorDetected(scale) => {
+                self.apply_scale_factor(scale);
                 Task::none()
             }
 
@@ -1507,6 +1540,90 @@ mod tests {
         let _ = app.handle_lua_msg(crate::lua::LuaToRustMsg::FollowHint("ab".to_string()));
         assert_eq!(app.lua_runtime.get_mode(), "normal");
         assert_eq!(app.tabs.active_tab().uri(), "about:help");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_app_hidpi_rescale_and_new_tab_scale_propagation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("neoweb_test_app_hidpi_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let (mut app, _task) = NeowebApp::with_config_dir(Some(temp_dir.clone()));
+
+        assert!((app.scale_factor - 1.0).abs() < f32::EPSILON);
+        assert!((app.tabs.active_engine().scale_factor() - 1.0).abs() < f32::EPSILON);
+
+        // Open a second tab while scale is 1.0
+        app.tabs.new_tab("about:help");
+        assert_eq!(app.tabs.len(), 2);
+
+        // 1. Opened window event returns a task querying scale factor (does not panic)
+        let _opened_task = app.update(Message::EventOccurred(Event::Window(
+            iced::window::Event::Opened {
+                position: None,
+                size: iced::Size::new(1280.0, 840.0),
+            },
+        )));
+
+        // 2. Rescale monitor 1.0 -> 1.5 propagates to all existing tabs
+        let _ = app.update(Message::EventOccurred(Event::Window(
+            iced::window::Event::Rescaled(1.5),
+        )));
+        assert!((app.scale_factor - 1.5).abs() < f32::EPSILON);
+        for tab in app.tabs.tabs() {
+            assert!((tab.engine.scale_factor() - 1.5).abs() < f32::EPSILON);
+            let (lw, lh) = tab.engine.viewport_size();
+            let frame = tab.engine.render_frame().expect("about frame rendered");
+            assert_eq!(frame.width, (lw as f32 * 1.5).round() as u32);
+            assert_eq!(frame.height, (lh as f32 * 1.5).round() as u32);
+        }
+
+        // 3. Newly opened tab inherits current active scale_factor (1.5)
+        app.tabs.new_tab("about:blank");
+        assert_eq!(app.tabs.len(), 3);
+        assert!((app.tabs.active_engine().scale_factor() - 1.5).abs() < f32::EPSILON);
+        let (lw, lh) = app.tabs.active_engine().viewport_size();
+        let new_tab_frame = app
+            .tabs
+            .active_engine()
+            .render_frame()
+            .expect("new tab frame rendered");
+        assert_eq!(new_tab_frame.width, (lw as f32 * 1.5).round() as u32);
+        assert_eq!(new_tab_frame.height, (lh as f32 * 1.5).round() as u32);
+
+        // 4. Invalid scale factors (NaN, 0.0, negative, inf) are ignored
+        for invalid in [f32::NAN, 0.0, -1.5, f32::INFINITY, f32::NEG_INFINITY] {
+            let _ = app.update(Message::EventOccurred(Event::Window(
+                iced::window::Event::Rescaled(invalid),
+            )));
+            assert!(
+                (app.scale_factor - 1.5).abs() < f32::EPSILON,
+                "Invalid scale {invalid} must be ignored"
+            );
+            for tab in app.tabs.tabs() {
+                assert!((tab.engine.scale_factor() - 1.5).abs() < f32::EPSILON);
+            }
+        }
+
+        // 5. Monitor transition 1.5 -> 1.0 -> 2.0 via Rescaled and ScaleFactorDetected
+        let _ = app.update(Message::EventOccurred(Event::Window(
+            iced::window::Event::Rescaled(1.0),
+        )));
+        assert!((app.scale_factor - 1.0).abs() < f32::EPSILON);
+        for tab in app.tabs.tabs() {
+            assert!((tab.engine.scale_factor() - 1.0).abs() < f32::EPSILON);
+        }
+
+        let _ = app.update(Message::ScaleFactorDetected(2.0));
+        assert!((app.scale_factor - 2.0).abs() < f32::EPSILON);
+        for tab in app.tabs.tabs() {
+            assert!((tab.engine.scale_factor() - 2.0).abs() < f32::EPSILON);
+            let (lw, lh) = tab.engine.viewport_size();
+            let frame = tab.engine.render_frame().expect("2x frame rendered");
+            assert_eq!(frame.width, lw * 2);
+            assert_eq!(frame.height, lh * 2);
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

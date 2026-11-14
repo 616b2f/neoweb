@@ -76,18 +76,26 @@ impl TabManager {
         }
     }
 
+    pub fn set_scale_factor_all(&mut self, scale_factor: f32) {
+        for tab in &mut self.tabs {
+            tab.engine.set_scale_factor(scale_factor);
+        }
+    }
+
     pub fn new_tab(&mut self, url: &str) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let old_idx = self.active_index;
-        let current_size = if old_idx < self.tabs.len() {
+        let (current_size, current_scale) = if old_idx < self.tabs.len() {
+            let scale = self.tabs[old_idx].engine.scale_factor();
             self.tabs[old_idx].engine.deactivate();
-            self.tabs[old_idx].engine.viewport_size()
+            (self.tabs[old_idx].engine.viewport_size(), scale)
         } else {
-            (1280, 784)
+            ((1280, 784), 1.0)
         };
         let mut new_tab = Tab::new(id, url);
         new_tab.engine.resize(current_size.0, current_size.1);
+        new_tab.engine.set_scale_factor(current_scale);
         new_tab.engine.activate();
         self.tabs.push(new_tab);
         self.active_index = self.tabs.len() - 1;

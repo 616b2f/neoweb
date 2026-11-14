@@ -667,6 +667,93 @@ fn test_live_servo_load() {
         assert_eq!(engine.progress(), 1.0);
     }
 
+    // 10. Verify HiDPI scaling & dynamic per-monitor rescale adaptation on live Servo WebView
+    engine.resize(1280, 700);
+    engine.set_scale_factor(1.5);
+    assert_eq!(engine.viewport_size(), (1280, 700));
+    assert!((engine.scale_factor() - 1.5).abs() < f32::EPSILON);
+    if let Some(wv) = &engine.webview {
+        assert!((wv.hidpi_scale_factor().get() - 1.5).abs() < f32::EPSILON);
+    }
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let _ = engine.poll_events();
+        if let Some(f) = engine.render_frame()
+            && f.width == 1920
+            && f.height == 1050
+        {
+            break;
+        }
+    }
+    let hidpi_frame = engine
+        .render_frame()
+        .expect("HiDPI live frame must be rendered");
+    assert_eq!(hidpi_frame.width, 1920);
+    assert_eq!(hidpi_frame.height, 1050);
+    assert_eq!(hidpi_frame.rgba_data.len(), 1920 * 1050 * 4);
+
+    let dpr_15: f64 = engine
+        .eval_js("window.devicePixelRatio")
+        .expect("eval_js devicePixelRatio at 1.5x should succeed")
+        .parse()
+        .expect("devicePixelRatio should parse as f64");
+    assert!(
+        (dpr_15 - 1.5).abs() < 0.01,
+        "Expected window.devicePixelRatio == 1.5, got {dpr_15}"
+    );
+    let inner_w_15: f64 = engine
+        .eval_js("window.innerWidth")
+        .expect("eval_js innerWidth at 1.5x should succeed")
+        .parse()
+        .expect("innerWidth should parse as f64");
+    assert!(
+        (inner_w_15 - 1280.0).abs() < 1.0,
+        "Expected logical window.innerWidth == 1280, got {inner_w_15}"
+    );
+
+    // Dynamic rescale transition 1.5 -> 1.0
+    engine.set_scale_factor(1.0);
+    assert_eq!(engine.viewport_size(), (1280, 700));
+    assert!((engine.scale_factor() - 1.0).abs() < f32::EPSILON);
+    if let Some(wv) = &engine.webview {
+        assert!((wv.hidpi_scale_factor().get() - 1.0).abs() < f32::EPSILON);
+    }
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let _ = engine.poll_events();
+        if let Some(f) = engine.render_frame()
+            && f.width == 1280
+            && f.height == 700
+        {
+            break;
+        }
+    }
+    let lo_frame = engine
+        .render_frame()
+        .expect("1.0x rescaled live frame must be rendered");
+    assert_eq!(lo_frame.width, 1280);
+    assert_eq!(lo_frame.height, 700);
+    assert_eq!(lo_frame.rgba_data.len(), 1280 * 700 * 4);
+
+    let dpr_10: f64 = engine
+        .eval_js("window.devicePixelRatio")
+        .expect("eval_js devicePixelRatio at 1.0x should succeed")
+        .parse()
+        .expect("devicePixelRatio should parse as f64");
+    assert!(
+        (dpr_10 - 1.0).abs() < 0.01,
+        "Expected window.devicePixelRatio == 1.0, got {dpr_10}"
+    );
+    let inner_w_10: f64 = engine
+        .eval_js("window.innerWidth")
+        .expect("eval_js innerWidth at 1.0x should succeed")
+        .parse()
+        .expect("innerWidth should parse as f64");
+    assert!(
+        (inner_w_10 - 1280.0).abs() < 1.0,
+        "Expected logical window.innerWidth == 1280, got {inner_w_10}"
+    );
+
     // 9. Verify W3C WebDriver client bridge against active Constellation
     let bc_id = engine.webview.as_ref().map(|wv| wv.id().into());
     drop(engine);
@@ -1625,6 +1712,40 @@ fn test_neoweb_geolocation_delegate_policy() {
     );
     assert_eq!(err.message, "Geolocation access denied by default privacy policy");
     assert!(matches!(err.kind, servo::GeolocationErrorKind::PermissionDenied));
+}
+
+#[test]
+fn test_servo_about_neoweb_offscreen_hidpi_scaling() {
+    let mut engine = ServoEngine::new("about:neoweb");
+    engine.resize(1000, 700);
+    assert_eq!(engine.viewport_size(), (1000, 700));
+    assert!((engine.scale_factor() - 1.0).abs() < f32::EPSILON);
+
+    let frame_1x = engine.render_frame().expect("1x about:neoweb frame");
+    assert_eq!(frame_1x.width, 1000);
+    assert_eq!(frame_1x.height, 700);
+    assert_eq!(frame_1x.rgba_data.len(), 1000 * 700 * 4);
+
+    // Rescale to 1.5x: logical viewport stays (1000, 700), physical RenderFrame is (1500, 1050)
+    engine.set_scale_factor(1.5);
+    assert_eq!(engine.viewport_size(), (1000, 700));
+    assert!((engine.scale_factor() - 1.5).abs() < f32::EPSILON);
+    assert_eq!(engine.physical_size(), (1500, 1050));
+
+    let frame_15x = engine.render_frame().expect("1.5x about:neoweb frame");
+    assert_eq!(frame_15x.width, 1500);
+    assert_eq!(frame_15x.height, 1050);
+    assert_eq!(frame_15x.rgba_data.len(), 1500 * 1050 * 4);
+
+    // Invalid inputs fallback to 1.0, out-of-range inputs clamp to [0.5, 8.0]
+    engine.set_scale_factor(f32::NAN);
+    assert!((engine.scale_factor() - 1.0).abs() < f32::EPSILON);
+    engine.set_scale_factor(12.0);
+    assert!((engine.scale_factor() - 8.0).abs() < f32::EPSILON);
+    engine.set_scale_factor(0.1);
+    assert!((engine.scale_factor() - 0.5).abs() < f32::EPSILON);
+    engine.set_scale_factor(-3.0);
+    assert!((engine.scale_factor() - 1.0).abs() < f32::EPSILON);
 }
 
 

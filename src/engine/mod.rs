@@ -166,6 +166,10 @@ pub trait WebEngine {
     fn handle_dialog_response(&mut self, _id: u64, _response: DialogResponse) {}
 
     fn resize(&mut self, _width: u32, _height: u32) {}
+    fn set_scale_factor(&mut self, _scale_factor: f32) {}
+    fn scale_factor(&self) -> f32 {
+        1.0
+    }
     fn viewport_size(&self) -> (u32, u32) {
         (1024, 768)
     }
