@@ -1256,15 +1256,15 @@ fn test_servo_favicon_dom_extraction_and_resolution() {
         "https://servo.org/svg/servo-symbol-color-no-container.svg"
     );
 
-    // 2. Verify that SVG favicon bytes are correctly transformed into 16x16 PNG
+    // 2. Verify that SVG favicon bytes are correctly transformed into 32x32 PNG
     let sample_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="63" height="63" viewBox="0 0 63 63">
         <path d="M13,38 L29,50 L29,61 Z" fill="#1192E8"/>
     </svg>"##;
     let png_bytes = crate::engine::icons::process_favicon_bytes(sample_svg.as_bytes())
         .expect("process_favicon_bytes must rasterize SVG favicon");
     let decoded = image::load_from_memory(&png_bytes).expect("Rasterized PNG must decode cleanly");
-    assert_eq!(decoded.width(), 16);
-    assert_eq!(decoded.height(), 16);
+    assert_eq!(decoded.width(), crate::engine::icons::FAVICON_SIZE);
+    assert_eq!(decoded.height(), crate::engine::icons::FAVICON_SIZE);
 
     // 3. Verify generation guard against stale favicon race conditions
     let mut engine = ServoEngine::new("about:blank");
@@ -1301,17 +1301,18 @@ fn test_servo_favicon_dom_extraction_and_resolution() {
         "Stale favicon generation must be rejected"
     );
 
-    // Simulate valid response for current generation
+    // Simulate valid DOM-extracted response for current generation
     if let Ok(mut st) = engine.tab_state.lock()
         && st.favicon_generation == new_gen
     {
         st.pending_favicon = Some(crate::engine::Favicon {
             glyph: "🌐".to_string(),
-            bytes: Some(png_bytes),
-            uri: Some(resolved),
+            bytes: Some(png_bytes.clone()),
+            uri: Some(resolved.clone()),
             is_custom: true,
         });
         st.has_custom_favicon = true;
+        st.has_dom_favicon = true;
     }
     let events = engine.poll_events();
     assert!(
@@ -1323,6 +1324,40 @@ fn test_servo_favicon_dom_extraction_and_resolution() {
     assert!(
         engine.favicon().is_some_and(|f| f.is_custom),
         "Engine favicon must be marked custom"
+    );
+    assert_eq!(
+        engine.favicon().and_then(|f| f.uri.as_deref()),
+        Some(resolved.as_str()),
+        "Engine favicon URI must match DOM-extracted SVG URL"
+    );
+
+    // 4. Verify that has_dom_favicon prevents late Servo raster fallback or /favicon.ico from overwriting DOM favicon
+    if let Ok(mut st) = engine.tab_state.lock()
+        && !st.has_dom_favicon
+    {
+        st.pending_favicon = Some(crate::engine::Favicon {
+            glyph: "🌐".to_string(),
+            bytes: Some(png_bytes),
+            uri: Some("https://servo.org/favicon.ico".to_string()),
+            is_custom: true,
+        });
+    }
+    assert!(
+        engine.tab_state.lock().unwrap().pending_favicon.is_none(),
+        "has_dom_favicon must block late raster fallback from overwriting DOM favicon"
+    );
+    let _ = engine.poll_events();
+    assert_eq!(
+        engine.favicon().and_then(|f| f.uri.as_deref()),
+        Some(resolved.as_str()),
+        "DOM favicon must remain intact after blocked fallback attempt"
+    );
+
+    // Navigating to a new URL must reset has_dom_favicon
+    engine.load_url("http://127.0.0.1:9/next");
+    assert!(
+        !engine.tab_state.lock().unwrap().has_dom_favicon,
+        "load_url must reset has_dom_favicon for the new navigation"
     );
 
     drop(engine);

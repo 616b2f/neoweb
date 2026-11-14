@@ -5,11 +5,14 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
 use std::sync::LazyLock;
 
+/// Target pixel dimension for normalized favicons (2x HiDPI backing for 16x16 logical DIPs).
+pub const FAVICON_SIZE: u32 = 32;
+
 fn encode_png(img: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut bytes);
     img.write_to(&mut cursor, image::ImageFormat::Png)
-        .expect("PNG encoding 16x16 icon failed");
+        .expect("PNG encoding icon failed");
     bytes
 }
 
@@ -306,13 +309,18 @@ fn adapt_dark_silhouette_contrast(img: &mut image::RgbaImage) {
     }
 }
 
-/// Normalizes an RGBA image into a contrast-adapted 16x16 PNG byte vector.
+/// Normalizes an RGBA image into a contrast-adapted 32x32 PNG byte vector.
 fn normalize_favicon_rgba(img: image::RgbaImage) -> Option<Vec<u8>> {
     if img.width() == 0 || img.height() == 0 {
         return None;
     }
-    let mut normalized = if img.width() != 16 || img.height() != 16 {
-        image::imageops::resize(&img, 16, 16, image::imageops::FilterType::Lanczos3)
+    let mut normalized = if img.width() != FAVICON_SIZE || img.height() != FAVICON_SIZE {
+        image::imageops::resize(
+            &img,
+            FAVICON_SIZE,
+            FAVICON_SIZE,
+            image::imageops::FilterType::Lanczos3,
+        )
     } else {
         img
     };
@@ -408,7 +416,7 @@ pub fn render_svg_to_png(
 }
 
 /// Processes raw favicon bytes in any format (ICO, PNG, SVG, WebP, JPEG, GIF, BMP)
-/// and normalizes them into clean 16x16 PNG bytes.
+/// and normalizes them into clean 32x32 PNG bytes.
 pub fn process_favicon_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.is_empty() {
         return None;
@@ -424,7 +432,7 @@ pub fn process_favicon_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
             .unwrap_or(false);
 
     if is_svg
-        && let Some(rgba) = render_svg_to_rgba(bytes, 16, 16)
+        && let Some(rgba) = render_svg_to_rgba(bytes, FAVICON_SIZE, FAVICON_SIZE)
         && let Some(png) = normalize_favicon_rgba(rgba)
     {
         return Some(png);
@@ -439,7 +447,7 @@ pub fn process_favicon_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
 
     // 3. Fallback to SVG if not caught by sample check
     if !is_svg
-        && let Some(rgba) = render_svg_to_rgba(bytes, 16, 16)
+        && let Some(rgba) = render_svg_to_rgba(bytes, FAVICON_SIZE, FAVICON_SIZE)
         && let Some(png) = normalize_favicon_rgba(rgba)
     {
         return Some(png);
@@ -517,8 +525,40 @@ mod tests {
         </svg>"#;
         let png = process_favicon_bytes(svg).expect("process_favicon_bytes should handle SVG");
         let img = image::load_from_memory(&png).expect("Valid PNG");
-        assert_eq!(img.width(), 16);
-        assert_eq!(img.height(), 16);
+        assert_eq!(img.width(), FAVICON_SIZE);
+        assert_eq!(img.height(), FAVICON_SIZE);
+    }
+
+    #[test]
+    fn test_32x32_raster_png_preserved_at_32x32_without_downscaling() {
+        let mut src = image::RgbaImage::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                // Fine 1px checkerboard detail that would be destroyed if downscaled to 16x16
+                let pixel = if (x + y) % 2 == 0 {
+                    Rgba([30, 140, 250, 255])
+                } else {
+                    Rgba([250, 180, 40, 255])
+                };
+                src.put_pixel(x, y, pixel);
+            }
+        }
+        let input_png = encode_png(&src);
+        let output_png = process_favicon_bytes(&input_png).expect("32x32 PNG should process");
+        let out = image::load_from_memory(&output_png)
+            .expect("Output must be valid PNG")
+            .into_rgba8();
+        assert_eq!(out.width(), 32);
+        assert_eq!(out.height(), 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                assert_eq!(
+                    out.get_pixel(x, y),
+                    src.get_pixel(x, y),
+                    "32x32 PNG pixel at ({x}, {y}) must be preserved 1:1 without resampling"
+                );
+            }
+        }
     }
 
     #[test]
@@ -529,8 +569,8 @@ mod tests {
 
         let png = parse_data_uri(&uri).expect("Should parse base64 SVG data URI");
         let img = image::load_from_memory(&png).expect("Valid PNG");
-        assert_eq!(img.width(), 16);
-        assert_eq!(img.height(), 16);
+        assert_eq!(img.width(), FAVICON_SIZE);
+        assert_eq!(img.height(), FAVICON_SIZE);
     }
 
     #[test]
@@ -538,8 +578,8 @@ mod tests {
         let uri = "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%3E%3Crect%20width%3D%2216%22%20height%3D%2216%22%20fill%3D%22yellow%22%2F%3E%3C%2Fsvg%3E";
         let png = parse_data_uri(uri).expect("Should parse percent-encoded SVG data URI");
         let img = image::load_from_memory(&png).expect("Valid PNG");
-        assert_eq!(img.width(), 16);
-        assert_eq!(img.height(), 16);
+        assert_eq!(img.width(), FAVICON_SIZE);
+        assert_eq!(img.height(), FAVICON_SIZE);
     }
 
     #[test]
@@ -568,22 +608,22 @@ mod tests {
         let img = image::load_from_memory(&png)
             .expect("Output must be valid PNG")
             .into_rgba8();
-        assert_eq!(img.width(), 16);
-        assert_eq!(img.height(), 16);
+        assert_eq!(img.width(), FAVICON_SIZE);
+        assert_eq!(img.height(), FAVICON_SIZE);
 
         assert_eq!(img.get_pixel(0, 0).0[3], 0);
-        assert_eq!(img.get_pixel(15, 15).0[3], 0);
+        assert_eq!(img.get_pixel(31, 31).0[3], 0);
         // #24292E (36, 41, 46) inverted -> #DBD6D1 (219, 214, 209)
-        assert_eq!(img.get_pixel(8, 8).0, [219, 214, 209, 255]);
+        assert_eq!(img.get_pixel(16, 16).0, [219, 214, 209, 255]);
     }
 
     #[test]
     fn test_dark_png_silhouette_preserves_alpha_and_brightens_rgb() {
-        let mut src = image::RgbaImage::new(16, 16);
-        for y in 0..16 {
-            for x in 0..16 {
-                let pixel = if (4..12).contains(&x) && (4..12).contains(&y) {
-                    if x == 4 || x == 11 || y == 4 || y == 11 {
+        let mut src = image::RgbaImage::new(FAVICON_SIZE, FAVICON_SIZE);
+        for y in 0..FAVICON_SIZE {
+            for x in 0..FAVICON_SIZE {
+                let pixel = if (8..24).contains(&x) && (8..24).contains(&y) {
+                    if x == 8 || x == 23 || y == 8 || y == 23 {
                         Rgba([0x11, 0x11, 0x11, 128])
                     } else {
                         Rgba([0x11, 0x11, 0x11, 255])
@@ -601,8 +641,8 @@ mod tests {
             .expect("Output must be valid PNG")
             .into_rgba8();
 
-        for y in 0..16 {
-            for x in 0..16 {
+        for y in 0..FAVICON_SIZE {
+            for x in 0..FAVICON_SIZE {
                 let orig = src.get_pixel(x, y).0;
                 let got = out.get_pixel(x, y).0;
                 assert_eq!(got[3], orig[3], "Alpha mismatch at ({x}, {y})");
@@ -624,7 +664,7 @@ mod tests {
         let red_png = process_favicon_bytes(red_svg).expect("Red SVG should process");
         let red_img = image::load_from_memory(&red_png).unwrap().into_rgba8();
         assert_eq!(red_img.get_pixel(0, 0).0[3], 0);
-        assert_eq!(red_img.get_pixel(8, 8).0, [255, 0, 0, 255]);
+        assert_eq!(red_img.get_pixel(16, 16).0, [255, 0, 0, 255]);
 
         // 2. Vivid blue rect SVG on transparent background (Rec.709 lum ~18 < 70, chroma = 255 >= 45)
         let blue_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
@@ -633,16 +673,16 @@ mod tests {
         let blue_png = process_favicon_bytes(blue_svg).expect("Blue SVG should process");
         let blue_img = image::load_from_memory(&blue_png).unwrap().into_rgba8();
         assert_eq!(blue_img.get_pixel(0, 0).0[3], 0);
-        assert_eq!(blue_img.get_pixel(8, 8).0, [0, 0, 255, 255]);
+        assert_eq!(blue_img.get_pixel(16, 16).0, [0, 0, 255, 255]);
 
         // 3. Multi-color transparent PNG
-        let mut multi = image::RgbaImage::new(16, 16);
-        for y in 0..16 {
-            for x in 0..16 {
+        let mut multi = image::RgbaImage::new(FAVICON_SIZE, FAVICON_SIZE);
+        for y in 0..FAVICON_SIZE {
+            for x in 0..FAVICON_SIZE {
                 let pixel = match (x, y) {
-                    (4..8, 4..8) => Rgba([255, 0, 0, 255]),
-                    (8..12, 4..8) => Rgba([0, 255, 0, 255]),
-                    (4..12, 8..12) => Rgba([0, 0, 255, 255]),
+                    (8..16, 8..16) => Rgba([255, 0, 0, 255]),
+                    (16..24, 8..16) => Rgba([0, 255, 0, 255]),
+                    (8..24, 16..24) => Rgba([0, 0, 255, 255]),
                     _ => Rgba([0, 0, 0, 0]),
                 };
                 multi.put_pixel(x, y, pixel);
@@ -653,8 +693,8 @@ mod tests {
         let multi_out = image::load_from_memory(&multi_out_png)
             .unwrap()
             .into_rgba8();
-        for y in 0..16 {
-            for x in 0..16 {
+        for y in 0..FAVICON_SIZE {
+            for x in 0..FAVICON_SIZE {
                 assert_eq!(multi_out.get_pixel(x, y), multi.get_pixel(x, y));
             }
         }
@@ -662,7 +702,7 @@ mod tests {
 
     #[test]
     fn test_opaque_dark_png_remains_unaffected() {
-        let mut src = image::RgbaImage::new(16, 16);
+        let mut src = image::RgbaImage::new(FAVICON_SIZE, FAVICON_SIZE);
         for pixel in src.pixels_mut() {
             *pixel = Rgba([0x11, 0x11, 0x11, 255]);
         }
@@ -675,12 +715,13 @@ mod tests {
 
     #[test]
     fn test_favicon_from_raw_pixels_dark_transparent_rgba8_is_brightened() {
-        let mut raw = vec![0u8; 16 * 16 * 4];
-        for y in 0..16usize {
-            for x in 0..16usize {
-                let idx = (y * 16 + x) * 4;
-                if (4..12).contains(&x) && (4..12).contains(&y) {
-                    let alpha = if x == 4 || x == 11 || y == 4 || y == 11 {
+        let size = FAVICON_SIZE as usize;
+        let mut raw = vec![0u8; size * size * 4];
+        for y in 0..size {
+            for x in 0..size {
+                let idx = (y * size + x) * 4;
+                if (8..24).contains(&x) && (8..24).contains(&y) {
+                    let alpha = if x == 8 || x == 23 || y == 8 || y == 23 {
                         128
                     } else {
                         255
@@ -693,16 +734,18 @@ mod tests {
             }
         }
 
-        let fav = favicon_from_raw_pixels(16, 16, servo::PixelFormat::RGBA8, &raw)
+        let fav = favicon_from_raw_pixels(FAVICON_SIZE, FAVICON_SIZE, servo::PixelFormat::RGBA8, &raw)
             .expect("Should produce Favicon");
         assert!(fav.is_custom);
         let bytes = fav.bytes.expect("Favicon must contain PNG bytes");
         let out = image::load_from_memory(&bytes)
             .expect("Valid PNG")
             .into_rgba8();
+        assert_eq!(out.width(), FAVICON_SIZE);
+        assert_eq!(out.height(), FAVICON_SIZE);
 
         assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 0]);
-        assert_eq!(out.get_pixel(4, 4).0, [219, 214, 209, 128]);
-        assert_eq!(out.get_pixel(8, 8).0, [219, 214, 209, 255]);
+        assert_eq!(out.get_pixel(8, 8).0, [219, 214, 209, 128]);
+        assert_eq!(out.get_pixel(16, 16).0, [219, 214, 209, 255]);
     }
 }

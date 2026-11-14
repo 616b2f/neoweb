@@ -602,7 +602,7 @@ impl ServoEngine {
     }
 
     /// Extracts favicon URL from the page DOM via SpiderMonkey evaluate_javascript
-    /// and asynchronously downloads/normalizes it into a 16x16 PNG Favicon.
+    /// and asynchronously downloads/normalizes it into a 32x32 PNG Favicon.
     fn extract_favicon_from_dom(&self) {
         if self.is_about_page || self.webview.is_none() {
             return;
@@ -619,23 +619,57 @@ impl ServoEngine {
         let current_favicon_uri = self.favicon.as_ref().and_then(|f| f.uri.clone());
 
         const FAVICON_QUERY_SCRIPT: &str = r#"(function() {
-            var selectors = [
-                'link[rel="icon"][type*="svg"]',
-                'link[rel~="icon"][type*="svg"]',
-                'link[rel="shortcut icon"]',
-                'link[rel="icon"]',
-                'link[rel~="icon"]',
-                'link[rel~="apple-touch-icon"]',
-                'link[rel="apple-touch-icon-precomposed"]'
-            ];
-            for (var i = 0; i < selectors.length; i++) {
-                var el = document.querySelector(selectors[i]);
-                if (el) {
-                    var href = el.href || el.getAttribute('href');
-                    if (href) return href;
+            var links = document.querySelectorAll('link[rel]');
+            var svgHref = "";
+            var bestSizedHref = "";
+            var bestSize = 0;
+            var appleHref = "";
+            var fallbackHref = "";
+
+            for (var i = 0; i < links.length; i++) {
+                var el = links[i];
+                var rel = (el.getAttribute('rel') || '').toLowerCase();
+                var href = el.href || el.getAttribute('href') || '';
+                if (!href) continue;
+
+                var tokens = rel.split(/\s+/);
+                var hasIcon = tokens.indexOf('icon') !== -1 || rel === 'shortcut icon';
+                var isApple = tokens.indexOf('apple-touch-icon') !== -1 ||
+                              tokens.indexOf('apple-touch-icon-precomposed') !== -1;
+
+                if (hasIcon) {
+                    var type = (el.getAttribute('type') || '').toLowerCase();
+                    var hrefLower = href.toLowerCase();
+                    if (!svgHref && (
+                        type.indexOf('svg') !== -1 ||
+                        hrefLower.endsWith('.svg') ||
+                        hrefLower.indexOf('.svg?') !== -1 ||
+                        hrefLower.indexOf('data:image/svg+xml') === 0
+                    )) {
+                        svgHref = href;
+                    }
+                    var sizes = (el.getAttribute('sizes') || '').toLowerCase();
+                    if (sizes) {
+                        var parts = sizes.split(/\s+/);
+                        for (var j = 0; j < parts.length; j++) {
+                            var m = parts[j].match(/^(\d+)x(\d+)$/);
+                            if (m) {
+                                var w = parseInt(m[1], 10);
+                                if (w >= 32 && w <= 192 && w > bestSize) {
+                                    bestSize = w;
+                                    bestSizedHref = href;
+                                }
+                            }
+                        }
+                    }
+                    if (!fallbackHref) {
+                        fallbackHref = href;
+                    }
+                } else if (isApple && !appleHref) {
+                    appleHref = href;
                 }
             }
-            return "";
+            return svgHref || bestSizedHref || appleHref || fallbackHref || "";
         })()"#;
 
         wv.evaluate_javascript(FAVICON_QUERY_SCRIPT, move |res| {
@@ -663,6 +697,10 @@ impl ServoEngine {
                 icon_raw
             };
 
+            if current_favicon_uri.as_deref() == Some(&abs_url) {
+                return;
+            }
+
             // 1. Handle data: URI
             if abs_url.starts_with("data:") {
                 if let Some(png) = icons::parse_data_uri(&abs_url)
@@ -676,6 +714,7 @@ impl ServoEngine {
                         is_custom: true,
                     });
                     st.has_custom_favicon = true;
+                    st.has_dom_favicon = true;
                     needs_paint_clone.store(true, Ordering::SeqCst);
                 }
                 return;
@@ -704,6 +743,7 @@ impl ServoEngine {
                             is_custom: true,
                         });
                         st.has_custom_favicon = true;
+                        st.has_dom_favicon = true;
                         needs_paint_clone.store(true, Ordering::SeqCst);
                     }
                 });
@@ -1049,6 +1089,7 @@ impl WebEngine for ServoEngine {
         let current_gen = if let Ok(mut st) = self.tab_state.lock() {
             st.pending_favicon = None;
             st.has_custom_favicon = false;
+            st.has_dom_favicon = false;
             st.favicon_generation += 1;
             st.favicon_generation
         } else {

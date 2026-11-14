@@ -18,6 +18,7 @@ pub struct ServoTabState {
     pub pending_favicon: Option<crate::engine::Favicon>,
     pub favicon_generation: u64,
     pub has_custom_favicon: bool,
+    pub has_dom_favicon: bool,
     pub pending_form_active: Option<bool>,
     pub pending_downloads: Vec<(String, Option<String>)>,
     pub pending_dialog: Option<(u64, EmbedderControlId, SimpleDialog)>,
@@ -83,7 +84,9 @@ impl WebViewDelegate for ServoTabDelegate {
         if let Some(img_ref) = webview.favicon()
             && let Some(fav) = crate::engine::icons::favicon_from_servo_image(&img_ref)
         {
-            if let Ok(mut state) = self.state.lock() {
+            if let Ok(mut state) = self.state.lock()
+                && !state.has_dom_favicon
+            {
                 state.pending_favicon = Some(fav);
                 state.has_custom_favicon = true;
             }
