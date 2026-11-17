@@ -104,6 +104,8 @@ pub struct ServoEngine {
     pub(crate) user_content_manager: Option<Rc<UserContentManager>>,
     needs_paint: Arc<AtomicBool>,
     pub(crate) tab_state: Arc<Mutex<ServoTabState>>,
+    pub(crate) webauthn: Arc<crate::engine::servo::webauthn::WebAuthnCoordinator>,
+    webauthn_injected_uri: Option<String>,
 }
 
 impl ServoEngine {
@@ -142,6 +144,8 @@ impl ServoEngine {
             user_content_manager: None,
             needs_paint: Arc::new(AtomicBool::new(false)),
             tab_state: Arc::new(Mutex::new(ServoTabState::default())),
+            webauthn: crate::engine::servo::webauthn::WebAuthnCoordinator::global(),
+            webauthn_injected_uri: None,
         };
 
         engine.load_url(initial_uri);
@@ -199,9 +203,10 @@ impl ServoEngine {
 
     fn ensure_webview(&mut self, initial_url: Option<url::Url>) -> Result<(), String> {
         if self.webview.is_none() {
-            let delegate = Rc::new(ServoTabDelegate::new(
+            let delegate = Rc::new(ServoTabDelegate::with_webauthn(
                 self.tab_state.clone(),
                 self.needs_paint.clone(),
+                self.webauthn.clone(),
             ));
             let initial_url_clone = initial_url.clone();
             let (phys_w, phys_h) = self.physical_size();
@@ -1032,6 +1037,10 @@ impl WebEngine for ServoEngine {
     }
 
     fn load_url(&mut self, url: &str) {
+        if let Some(wv) = &self.webview {
+            self.webauthn.invalidate_navigation(&wv.id().to_string());
+        }
+        self.webauthn_injected_uri = None;
         self.is_traversing_history = false;
         self.pending_traversal = None;
         let normalized = Self::normalize_url(url);
@@ -1741,6 +1750,21 @@ impl WebEngine for ServoEngine {
     }
 
     fn handle_dialog_response(&mut self, id: u64, response: DialogResponse) {
+        match &response {
+            DialogResponse::Ok(Some(pin)) => {
+                if self
+                    .webauthn
+                    .submit_pin(id, zeroize::Zeroizing::new(pin.clone()))
+                {
+                    return;
+                }
+            }
+            DialogResponse::Ok(None) | DialogResponse::Cancel => {
+                if self.webauthn.cancel_pin(id) {
+                    return;
+                }
+            }
+        }
         if let Some((active_id, _, _, _)) = &self.active_dialog
             && *active_id == id
         {
@@ -1767,6 +1791,11 @@ impl WebEngine for ServoEngine {
             }
             self.needs_paint.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn cancel_webauthn(&mut self) {
+        let key = self.webview.as_ref().map(|w| w.id().to_string());
+        self.webauthn.cancel_active_with_cooldown(key.as_deref());
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -1833,6 +1862,7 @@ impl WebEngine for ServoEngine {
             }
             wv.show();
             wv.set_focused(true);
+            self.webauthn.set_active_tab(Some(&wv.id().to_string()));
             let frame_stale = self
                 .frame
                 .as_ref()
@@ -1845,6 +1875,7 @@ impl WebEngine for ServoEngine {
 
     fn deactivate(&mut self) {
         if let Some(wv) = &self.webview {
+            self.webauthn.deactivate_tab(&wv.id().to_string());
             wv.hide();
             wv.set_focused(false);
         }
@@ -2076,6 +2107,7 @@ impl WebEngine for ServoEngine {
         }
 
         let mut should_extract_favicon = false;
+        let mut should_inject_webauthn = false;
         // Process tab delegate events
         if let Ok(mut state) = self.tab_state.lock() {
             if let Some(fav) = state.pending_favicon.take() {
@@ -2240,14 +2272,71 @@ impl WebEngine for ServoEngine {
                 self.progress = p;
                 self.events.push(EngineEvent::ProgressChanged(p));
 
+                if matches!(mapped, LoadStatus::Provisional) {
+                    self.webauthn_injected_uri = None;
+                }
                 if matches!(mapped, LoadStatus::Committed | LoadStatus::Finished) {
                     should_extract_favicon = true;
+                    should_inject_webauthn = !self.is_about_page
+                        && self.webauthn_injected_uri.as_deref() != Some(self.uri.as_str());
                 }
             }
         }
 
         if should_extract_favicon {
             self.extract_favicon_from_dom();
+        }
+
+        if should_inject_webauthn && let Some(wv) = &self.webview {
+            let wv_key = wv.id().to_string();
+            if let Some(token) = self.webauthn.issue_token_for_url(&wv_key, &self.uri) {
+                let script =
+                    crate::engine::servo::webauthn::build_webauthn_polyfill_script(&token);
+                wv.evaluate_javascript(script, |_| {});
+                self.webauthn_injected_uri = Some(self.uri.clone());
+            }
+        }
+
+        if let Some(wv) = &self.webview {
+            for ev in self.webauthn.drain_ui_events(&wv.id().to_string()) {
+                match ev {
+                    crate::engine::servo::webauthn::WebAuthnUiEvent::TouchRequired {
+                        rp_id,
+                        origin,
+                    } => {
+                        self.events
+                            .push(EngineEvent::WebAuthnTouchRequired { rp_id, origin });
+                    }
+                    crate::engine::servo::webauthn::WebAuthnUiEvent::PinPrompt {
+                        dialog_id,
+                        rp_id,
+                        origin,
+                        retries_left,
+                    } => {
+                        let retries_suffix = retries_left
+                            .map(|r| format!(" ({r} retries left)"))
+                            .unwrap_or_default();
+                        let message = format!(
+                            "Enter security key PIN for {rp_id} ({origin}){retries_suffix}:"
+                        );
+                        self.events.push(EngineEvent::Dialog(DialogRequest {
+                            id: dialog_id,
+                            kind: DialogKind::Pin {
+                                message,
+                                rp_id,
+                                origin,
+                                retries_left,
+                            },
+                        }));
+                    }
+                    crate::engine::servo::webauthn::WebAuthnUiEvent::DismissPinDialog(id) => {
+                        self.events.push(EngineEvent::DialogDismissed(id));
+                    }
+                    crate::engine::servo::webauthn::WebAuthnUiEvent::DismissTouchNotice => {
+                        self.events.push(EngineEvent::WebAuthnDismissed);
+                    }
+                }
+            }
         }
 
         // Paint frame if requested by Servo or if completed real web page needs initial frame

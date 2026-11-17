@@ -7,6 +7,7 @@ pub mod hints;
 pub mod host;
 pub mod polyfills;
 pub mod search;
+pub mod webauthn;
 pub mod webdriver;
 
 #[cfg(test)]

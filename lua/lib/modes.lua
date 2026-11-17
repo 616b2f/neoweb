@@ -187,7 +187,7 @@ function _M.handle_key(w, key)
                     dialog.confirm(w)
                     return true
                 end
-            elseif cur.type == "prompt" then
+            elseif cur.type == "prompt" or cur.type == "pin" then
                 if key == "<BS>" or key == "<C-h>" then
                     local s = cur.input or ""
                     if #s > 0 then

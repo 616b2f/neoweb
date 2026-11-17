@@ -18,7 +18,7 @@ function _M.show(w, id, dtype, message, default_val)
         input = tostring(default_val or ""),
     }
 
-    local modes = package.loaded["modes"]
+    local modes = package.loaded["modes"] or require("modes")
     if modes and modes.set_mode then
         modes.set_mode(w, "dialog")
     end
@@ -33,8 +33,9 @@ function _M.dismiss(w, id)
     w = w or _G.w
     if _M.current and (not id or _M.current.id == id) then
         local old_id = _M.current.id
+        _M.current.input = ""
         _M.current = nil
-        local modes = package.loaded["modes"]
+        local modes = package.loaded["modes"] or require("modes")
         if modes and modes.get_mode and modes.get_mode() == "dialog" then
             modes.set_mode(w, "normal")
         end
@@ -52,13 +53,15 @@ function _M.confirm(w)
     end
 
     local cur = _M.current
-    local val = (cur.type == "prompt") and cur.input or nil
+    local val = (cur.type == "prompt" or cur.type == "pin") and cur.input or nil
+    cur.input = ""
 
     if w and w.confirm_dialog then
         w:confirm_dialog(cur.id, val)
     elseif w and w.respond_dialog then
         w:respond_dialog(cur.id, true, val)
     end
+    val = nil
 
     _M.current = nil
     local modes = package.loaded["modes"]
@@ -75,6 +78,7 @@ function _M.cancel(w)
     end
 
     local cur = _M.current
+    cur.input = ""
     if w and w.cancel_dialog then
         w:cancel_dialog(cur.id)
     elseif w and w.respond_dialog then

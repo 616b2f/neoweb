@@ -356,6 +356,15 @@ impl NeowebApp {
                 crate::engine::EngineEvent::DialogDismissed(id) => {
                     self.lua_runtime.dismiss_dialog(id);
                 }
+                crate::engine::EngineEvent::WebAuthnTouchRequired { rp_id, origin } => {
+                    self.lua_runtime.notify(
+                        "info",
+                        &format!("🔑 Touch your security key for {rp_id} ({origin})..."),
+                    );
+                }
+                crate::engine::EngineEvent::WebAuthnDismissed => {
+                    self.lua_runtime.clear_notification();
+                }
             }
         }
 
@@ -370,6 +379,9 @@ impl NeowebApp {
         text: Option<&str>,
     ) -> Task<Message> {
         if let Some(key_str) = format_iced_key(&key, &modifiers, text) {
+            if key_str == "<Esc>" && !self.tabs.is_empty() {
+                self.tabs.active_engine_mut().cancel_webauthn();
+            }
             let _handled = self.lua_runtime.handle_key(&key_str);
             return self.drain_lua_messages();
         }

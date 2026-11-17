@@ -1154,6 +1154,7 @@ impl LuaRuntime {
                 message,
                 default_value,
             } => ("prompt", message.as_str(), default_value.as_str()),
+            crate::engine::DialogKind::Pin { message, .. } => ("pin", message.as_str(), ""),
         };
         let code = r#"
             local id, dtype, message, default_val = ...

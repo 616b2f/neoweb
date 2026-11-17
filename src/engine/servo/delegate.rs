@@ -1,10 +1,11 @@
 //! Servo WebView delegate and per-tab navigation state.
 
 use crate::engine::servo::dampening::SharedJsLogDampener;
+use crate::engine::servo::webauthn::WebAuthnCoordinator;
 use servo::{
     EmbedderControl, EmbedderControlId, GeolocationDelegate, GeolocationError,
     GeolocationPositionData, GeolocationWatchId, LoadStatus, NavigationRequest, PositionRequest,
-    PositionWatch, SimpleDialog, WebView, WebViewDelegate,
+    PositionWatch, SimpleDialog, WebResourceLoad, WebView, WebViewDelegate,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,7 @@ pub struct ServoTabDelegate {
     pub state: Arc<Mutex<ServoTabState>>,
     pub needs_paint: Arc<AtomicBool>,
     pub dampener: SharedJsLogDampener,
+    pub webauthn: Arc<WebAuthnCoordinator>,
 }
 
 impl ServoTabDelegate {
@@ -41,6 +43,7 @@ impl ServoTabDelegate {
             state,
             needs_paint,
             dampener: crate::engine::servo::dampening::JsLogDampener::new_shared(),
+            webauthn: WebAuthnCoordinator::global(),
         }
     }
 
@@ -54,12 +57,29 @@ impl ServoTabDelegate {
             state,
             needs_paint,
             dampener,
+            webauthn: WebAuthnCoordinator::global(),
+        }
+    }
+
+    /// Creates a `ServoTabDelegate` with an explicit WebAuthn coordinator.
+    pub fn with_webauthn(
+        state: Arc<Mutex<ServoTabState>>,
+        needs_paint: Arc<AtomicBool>,
+        webauthn: Arc<WebAuthnCoordinator>,
+    ) -> Self {
+        Self {
+            state,
+            needs_paint,
+            dampener: crate::engine::servo::dampening::JsLogDampener::new_shared(),
+            webauthn,
         }
     }
 }
 
 impl WebViewDelegate for ServoTabDelegate {
-    fn notify_url_changed(&self, _webview: WebView, url: url::Url) {
+    fn notify_url_changed(&self, webview: WebView, url: url::Url) {
+        self.webauthn
+            .invalidate_navigation(&webview.id().to_string());
         if let Ok(mut state) = self.state.lock() {
             state.pending_url = Some(url.to_string());
         }
@@ -71,7 +91,11 @@ impl WebViewDelegate for ServoTabDelegate {
         }
     }
 
-    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        if matches!(status, LoadStatus::Started) {
+            self.webauthn
+                .invalidate_navigation(&webview.id().to_string());
+        }
         if let Ok(mut state) = self.state.lock() {
             state.pending_status = Some(status);
         }
@@ -165,6 +189,14 @@ impl WebViewDelegate for ServoTabDelegate {
             state.hide_control_id = Some(control_id);
         }
         self.needs_paint.store(true, Ordering::SeqCst);
+    }
+
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        let _ = crate::engine::servo::webauthn::handle_web_resource_load(
+            &self.webauthn,
+            webview.id(),
+            load,
+        );
     }
 
     fn show_console_message(&self, _webview: WebView, level: servo::ConsoleLogLevel, message: String) {

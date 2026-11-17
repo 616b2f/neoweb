@@ -83,6 +83,12 @@ pub enum DialogKind {
         message: String,
         default_value: String,
     },
+    Pin {
+        message: String,
+        rp_id: String,
+        origin: String,
+        retries_left: Option<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +119,11 @@ pub enum EngineEvent {
     },
     Dialog(DialogRequest),
     DialogDismissed(u64),
+    WebAuthnTouchRequired {
+        rp_id: String,
+        origin: String,
+    },
+    WebAuthnDismissed,
 }
 
 pub trait WebEngine {
@@ -164,6 +175,7 @@ pub trait WebEngine {
         None
     }
     fn handle_dialog_response(&mut self, _id: u64, _response: DialogResponse) {}
+    fn cancel_webauthn(&mut self) {}
 
     fn resize(&mut self, _width: u32, _height: u32) {}
     fn set_scale_factor(&mut self, _scale_factor: f32) {}

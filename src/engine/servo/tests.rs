@@ -1748,5 +1748,545 @@ fn test_servo_about_neoweb_offscreen_hidpi_scaling() {
     assert!((engine.scale_factor() - 1.0).abs() < f32::EPSILON);
 }
 
+mod webauthn_behavioral_tests {
+    use crate::engine::servo::webauthn::{
+        CollectedClientData, MAX_RPC_PAYLOAD_BYTES, RPC_CANCEL_PATH, RPC_POLL_PATH,
+        RPC_START_PATH, WebAuthnAssertionResult, WebAuthnAttestationResult, WebAuthnBackend,
+        WebAuthnCancelHandle, WebAuthnCoordinator, WebAuthnError, WebAuthnHardwareStatus,
+        WebAuthnRegisterRequest, WebAuthnSignRequest, WebAuthnUiEvent,
+    };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use http::Method;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use zeroize::Zeroizing;
+
+    struct MockCancelHandle(Arc<AtomicBool>);
+    impl WebAuthnCancelHandle for MockCancelHandle {
+        fn cancel(&self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockWebAuthnBackend {
+        pub pin_mode: bool,
+        pub hang_forever: bool,
+        pub wrong_pin_once: bool,
+        pub last_client_data_hash: Arc<Mutex<Option<[u8; 32]>>>,
+        pub cancelled_count: Arc<AtomicUsize>,
+    }
+
+    impl WebAuthnBackend for MockWebAuthnBackend {
+        fn start_register(
+            &self,
+            _timeout_ms: u64,
+            req: WebAuthnRegisterRequest,
+            status_tx: Sender<WebAuthnHardwareStatus>,
+            done_tx: Sender<Result<WebAuthnAttestationResult, WebAuthnError>>,
+        ) -> Result<Box<dyn WebAuthnCancelHandle>, WebAuthnError> {
+            *self.last_client_data_hash.lock().unwrap() = Some(req.client_data_hash);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_clone = cancel_flag.clone();
+            let cancelled_count = self.cancelled_count.clone();
+            let pin_mode = self.pin_mode;
+            let hang = self.hang_forever;
+            let wrong_pin_once = self.wrong_pin_once;
+
+            std::thread::spawn(move || {
+                if hang {
+                    while !cancel_clone.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    cancelled_count.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let _ = status_tx.send(WebAuthnHardwareStatus::PresenceRequired);
+                if pin_mode {
+                    let (ptx, prx) = std::sync::mpsc::channel::<Zeroizing<String>>();
+                    let _ = status_tx.send(WebAuthnHardwareStatus::PinRequired {
+                        retries_left: Some(8),
+                        responder: Box::new(move |pin| {
+                            let _ = ptx.send(pin);
+                        }),
+                    });
+                    if let Ok(pin) = prx.recv_timeout(Duration::from_secs(2)) {
+                        if wrong_pin_once && pin.as_str() != "1234" {
+                            let (ptx2, prx2) = std::sync::mpsc::channel::<Zeroizing<String>>();
+                            let _ = status_tx.send(WebAuthnHardwareStatus::InvalidPin {
+                                retries_left: Some(7),
+                                responder: Box::new(move |pin2| {
+                                    let _ = ptx2.send(pin2);
+                                }),
+                            });
+                            if prx2.recv_timeout(Duration::from_millis(150)).is_err() {
+                                let _ = done_tx.send(Err(WebAuthnError::not_allowed(
+                                    "Wrong PIN; awaiting explicit user retry",
+                                )));
+                                return;
+                            }
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                let _ = done_tx.send(Ok(WebAuthnAttestationResult {
+                    credential_id: b"mock-cred-id".to_vec(),
+                    attestation_object: b"mock-att-obj".to_vec(),
+                }));
+            });
+
+            Ok(Box::new(MockCancelHandle(cancel_flag)))
+        }
+
+        fn start_sign(
+            &self,
+            _timeout_ms: u64,
+            req: WebAuthnSignRequest,
+            status_tx: Sender<WebAuthnHardwareStatus>,
+            done_tx: Sender<Result<WebAuthnAssertionResult, WebAuthnError>>,
+        ) -> Result<Box<dyn WebAuthnCancelHandle>, WebAuthnError> {
+            *self.last_client_data_hash.lock().unwrap() = Some(req.client_data_hash);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_clone = cancel_flag.clone();
+            let hang = self.hang_forever;
+
+            std::thread::spawn(move || {
+                if hang {
+                    while !cancel_clone.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return;
+                }
+                let _ = status_tx.send(WebAuthnHardwareStatus::PresenceRequired);
+                let _ = done_tx.send(Ok(WebAuthnAssertionResult {
+                    credential_id: b"mock-cred-id".to_vec(),
+                    authenticator_data: vec![0xAA; 37],
+                    signature: b"mock-sig".to_vec(),
+                    user_handle: Some(b"user-1".to_vec()),
+                }));
+            });
+
+            Ok(Box::new(MockCancelHandle(cancel_flag)))
+        }
+    }
+
+    fn encode_payload(v: Value) -> Vec<u8> {
+        URL_SAFE_NO_PAD.encode(v.to_string().as_bytes()).into_bytes()
+    }
+
+    fn poll_until_done(
+        coord: &WebAuthnCoordinator,
+        tab: &str,
+        origin: &str,
+        token: &str,
+        ceremony_id: &str,
+    ) -> Value {
+        let payload = encode_payload(json!({ "ceremonyId": ceremony_id }));
+        for _ in 0..80 {
+            let (status, body) = coord.handle_rpc_request(
+                tab,
+                RPC_POLL_PATH,
+                &Method::POST,
+                true,
+                Some(origin),
+                Some(token),
+                Some(&payload),
+            );
+            assert_eq!(status, 200);
+            let val: Value = serde_json::from_str(&body).unwrap();
+            if val["status"] != "pending" {
+                return val;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("Timed out polling WebAuthn ceremony");
+    }
+
+    #[test]
+    fn test_webauthn_create_and_get_happy_paths_non_blocking() {
+        let backend = Arc::new(MockWebAuthnBackend::default());
+        let coord = WebAuthnCoordinator::with_cooldown(backend.clone(), Duration::from_secs(2));
+        coord.set_active_tab(Some("tab-1"));
+        let token = coord
+            .issue_token_for_url("tab-1", "https://auth.example.com/login")
+            .unwrap();
+
+        // 1. Registration (create)
+        let create_payload = encode_payload(json!({
+            "op": "create",
+            "challenge": "AQIDBA",
+            "rp": { "id": "example.com", "name": "Example" },
+            "user": { "id": "dXNlci0x", "name": "alice" },
+            "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }]
+        }));
+        let start_t0 = Instant::now();
+        let (status, body) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://auth.example.com"),
+            Some(&token),
+            Some(&create_payload),
+        );
+        assert!(start_t0.elapsed() < Duration::from_millis(50), "RPC /start must return immediately");
+        assert_eq!(status, 200);
+        let start_val: Value = serde_json::from_str(&body).unwrap();
+        let cid = start_val["ceremony_id"].as_str().unwrap();
+
+        let res = poll_until_done(&coord, "tab-1", "https://auth.example.com", &token, cid);
+        assert_eq!(res["status"], "resolved");
+        let cdj_bytes = URL_SAFE_NO_PAD
+            .decode(res["credential"]["response"]["clientDataJSON"].as_str().unwrap())
+            .unwrap();
+        let cdj: CollectedClientData = serde_json::from_slice(&cdj_bytes).unwrap();
+        assert_eq!(cdj.kind, "webauthn.create");
+        assert_eq!(cdj.origin, "https://auth.example.com");
+        assert!(!cdj.cross_origin);
+
+        // 2. Assertion (get)
+        let get_payload = encode_payload(json!({
+            "op": "get",
+            "challenge": "BQYHCA",
+            "rpId": "example.com",
+            "allowCredentials": [{ "type": "public-key", "id": "bW9jay1jcmVkLWlk" }]
+        }));
+        let (status2, body2) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://auth.example.com"),
+            Some(&token),
+            Some(&get_payload),
+        );
+        assert_eq!(status2, 200);
+        let cid2 = serde_json::from_str::<Value>(&body2).unwrap()["ceremony_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let res2 = poll_until_done(&coord, "tab-1", "https://auth.example.com", &token, &cid2);
+        assert_eq!(res2["status"], "resolved");
+        assert!(res2["credential"]["response"]["signature"].is_string());
+    }
+
+    #[test]
+    fn test_webauthn_fail_closed_rpc_and_token_replay_checks() {
+        let backend = Arc::new(MockWebAuthnBackend::default());
+        let coord = WebAuthnCoordinator::with_cooldown(backend, Duration::from_secs(2));
+        coord.set_active_tab(Some("tab-1"));
+        let token = coord
+            .issue_token_for_url("tab-1", "https://app.example.com")
+            .unwrap();
+        let payload = encode_payload(json!({
+            "op": "get",
+            "challenge": "AQID"
+        }));
+
+        // Wrong HTTP method -> 403
+        let (s, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::GET,
+            true,
+            Some("https://app.example.com"),
+            Some(&token),
+            Some(&payload),
+        );
+        assert_eq!(s, 403);
+
+        // Non-Empty Destination -> 403
+        let (s, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            false,
+            Some("https://app.example.com"),
+            Some(&token),
+            Some(&payload),
+        );
+        assert_eq!(s, 403);
+
+        // Oversized > 64 KiB payload -> 403
+        let huge = vec![b'A'; MAX_RPC_PAYLOAD_BYTES + 1];
+        let (s, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://app.example.com"),
+            Some(&token),
+            Some(&huge),
+        );
+        assert_eq!(s, 403);
+
+        // Unknown /__neoweb_webauthn_rpc__/* endpoint -> 403
+        let (s, _) = coord.handle_rpc_request(
+            "tab-1",
+            "/__neoweb_webauthn_rpc__/evil",
+            &Method::POST,
+            true,
+            Some("https://app.example.com"),
+            Some(&token),
+            Some(&payload),
+        );
+        assert_eq!(s, 403);
+
+        // Origin mismatch / token replay -> 403
+        let (s, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://evil.com"),
+            Some(&token),
+            Some(&payload),
+        );
+        assert_eq!(s, 403);
+
+        // Navigation invalidates token
+        coord.invalidate_navigation("tab-1");
+        let (s, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://app.example.com"),
+            Some(&token),
+            Some(&payload),
+        );
+        assert_eq!(s, 403);
+    }
+
+    #[test]
+    fn test_webauthn_active_tab_global_lock_and_cooldown() {
+        let backend = Arc::new(MockWebAuthnBackend {
+            hang_forever: true,
+            ..Default::default()
+        });
+        let coord = WebAuthnCoordinator::with_cooldown(backend, Duration::from_secs(2));
+        coord.set_active_tab(Some("tab-1"));
+        let tok1 = coord.issue_token_for_url("tab-1", "https://a.example.com").unwrap();
+        let tok2 = coord.issue_token_for_url("tab-2", "https://b.example.com").unwrap();
+
+        let payload = encode_payload(json!({ "op": "get", "challenge": "AQID" }));
+
+        // Background tab rejected by active-tab focus lock
+        let (s_bg, _) = coord.handle_rpc_request(
+            "tab-2",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://b.example.com"),
+            Some(&tok2),
+            Some(&payload),
+        );
+        assert_eq!(s_bg, 403);
+
+        // Start ceremony on active tab-1
+        let (s1, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://a.example.com"),
+            Some(&tok1),
+            Some(&payload),
+        );
+        assert_eq!(s1, 200);
+
+        // Concurrent ceremony rejected by single global ceremony lock
+        let (s_dup, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://a.example.com"),
+            Some(&tok1),
+            Some(&payload),
+        );
+        assert_eq!(s_dup, 409);
+
+        // <Esc> user cancel triggers cooldown
+        coord.cancel_active_with_cooldown(Some("tab-1"));
+        let (s_cool, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://a.example.com"),
+            Some(&tok1),
+            Some(&payload),
+        );
+        assert_eq!(s_cool, 429);
+    }
+
+    #[test]
+    fn test_webauthn_masked_zeroized_pin_and_no_auto_retry() {
+        let backend = Arc::new(MockWebAuthnBackend {
+            pin_mode: true,
+            wrong_pin_once: true,
+            ..Default::default()
+        });
+        let coord = WebAuthnCoordinator::with_cooldown(backend, Duration::from_secs(2));
+        coord.set_active_tab(Some("tab-1"));
+        let token = coord.issue_token_for_url("tab-1", "https://bank.example.com").unwrap();
+        let payload = encode_payload(json!({
+            "op": "create",
+            "challenge": "AQID",
+            "rp": { "id": "bank.example.com" },
+            "user": { "id": "dTE" }
+        }));
+
+        let (s, body) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://bank.example.com"),
+            Some(&token),
+            Some(&payload),
+        );
+        assert_eq!(s, 200);
+        let cid = serde_json::from_str::<Value>(&body).unwrap()["ceremony_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Wait for PinRequired UI event
+        let mut dialog_id = None;
+        for _ in 0..40 {
+            for ev in coord.drain_ui_events("tab-1") {
+                if let WebAuthnUiEvent::PinPrompt {
+                    dialog_id: id,
+                    rp_id,
+                    origin,
+                    retries_left,
+                } = ev
+                {
+                    assert_eq!(rp_id, "bank.example.com");
+                    assert_eq!(origin, "https://bank.example.com");
+                    assert_eq!(retries_left, Some(8));
+                    dialog_id = Some(id);
+                }
+            }
+            if dialog_id.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let dlg_id = dialog_id.expect("Expected PinPrompt UI event");
+
+        // Submit wrong PIN; verify no auto-retry happens and retries_left=7 is surfaced
+        assert!(coord.submit_pin(dlg_id, Zeroizing::new("9999".to_string())));
+
+        let mut retry_dialog = None;
+        for _ in 0..40 {
+            for ev in coord.drain_ui_events("tab-1") {
+                if let WebAuthnUiEvent::PinPrompt {
+                    dialog_id: id2,
+                    retries_left,
+                    ..
+                } = ev
+                {
+                    assert_eq!(retries_left, Some(7));
+                    retry_dialog = Some(id2);
+                }
+            }
+            if retry_dialog.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(retry_dialog.is_some(), "Expected second PinPrompt with retries_left=7");
+
+        // Verify ceremony fails cleanly if user doesn't re-submit (no automatic retry loop)
+        let outcome = poll_until_done(&coord, "tab-1", "https://bank.example.com", &token, &cid);
+        assert_eq!(outcome["status"], "rejected");
+    }
+
+    #[test]
+    fn test_webauthn_abort_signal_cancel_and_lua_pin_masking() {
+        let backend = Arc::new(MockWebAuthnBackend {
+            hang_forever: true,
+            ..Default::default()
+        });
+        let coord = WebAuthnCoordinator::with_cooldown(backend.clone(), Duration::from_secs(2));
+        coord.set_active_tab(Some("tab-1"));
+        let token = coord.issue_token_for_url("tab-1", "https://id.example.com").unwrap();
+        let payload = encode_payload(json!({ "op": "get", "challenge": "AQID" }));
+
+        let (s, body) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://id.example.com"),
+            Some(&token),
+            Some(&payload),
+        );
+        assert_eq!(s, 200);
+        let cid = serde_json::from_str::<Value>(&body).unwrap()["ceremony_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Simulate JS AbortSignal -> /cancel
+        let cancel_payload = encode_payload(json!({ "ceremonyId": cid }));
+        let (sc, _) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_CANCEL_PATH,
+            &Method::POST,
+            true,
+            Some("https://id.example.com"),
+            Some(&token),
+            Some(&cancel_payload),
+        );
+        assert_eq!(sc, 200);
+
+        let outcome = poll_until_done(&coord, "tab-1", "https://id.example.com", &token, &cid);
+        assert_eq!(outcome["status"], "rejected");
+        assert_eq!(outcome["error"], "AbortError");
+
+        // Verify Lua masked PIN dialog renders bullets ("●") and wipes input on confirm
+        let temp_dir =
+            std::env::temp_dir().join(format!("neoweb_webauthn_pin_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let lua_tx = crate::lua::bridge::LuaSender::new(tx);
+        let bookmarks = Arc::new(Mutex::new(crate::bookmarks::BookmarkStore::new(Some(
+            temp_dir.join("Bookmarks"),
+        ))));
+        let storage = Arc::new(Mutex::new(
+            crate::storage::Storage::in_memory().expect("storage"),
+        ));
+        let lua_rt = crate::lua::LuaRuntime::new(lua_tx, bookmarks, storage).expect("Lua runtime");
+        lua_rt.show_dialog(
+            999,
+            &crate::engine::DialogKind::Pin {
+                message: "Enter PIN for id.example.com".to_string(),
+                rp_id: "id.example.com".to_string(),
+                origin: "https://id.example.com".to_string(),
+                retries_left: Some(8),
+            },
+        );
+        assert!(lua_rt.handle_key("4"));
+        assert!(lua_rt.handle_key("2"));
+        let view = lua_rt.get_dialog_view().expect("PIN dialog view");
+        let rendered_json = format!("{view:?}");
+        assert!(rendered_json.contains("●●"), "PIN must be masked with bullets: {rendered_json}");
+        assert!(!rendered_json.contains("42"), "Plaintext PIN must never appear in UI tree");
+        assert!(lua_rt.handle_key("<CR>"));
+        assert!(lua_rt.get_dialog_view().is_none(), "PIN dialog must close and wipe after confirm");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
+
+
 
 

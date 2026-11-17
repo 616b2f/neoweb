@@ -23,6 +23,9 @@ function _M.build(data, w)
     elseif dtype == "prompt" then
         badge_text = "[PROMPT]"
         badge_color = "magenta"
+    elseif dtype == "pin" then
+        badge_text = "[PIN]"
+        badge_color = "yellow"
     end
 
     local ok_cb = ui.register_callback(function()
@@ -44,12 +47,23 @@ function _M.build(data, w)
         ui.text(data.message or "", { size = 12, color = "primary" }),
     }
 
-    if dtype == "prompt" then
+    if dtype == "prompt" or dtype == "pin" then
         table.insert(row_children, ui.space({ width = 8 }))
-        local input_text = data.input or ""
+        local raw_input = data.input or ""
+        local display_text = raw_input
+        if dtype == "pin" then
+            local char_count = 0
+            for i = 1, #raw_input do
+                local b = raw_input:byte(i)
+                if b < 0x80 or b >= 0xC0 then
+                    char_count = char_count + 1
+                end
+            end
+            display_text = string.rep("●", char_count)
+        end
         table.insert(row_children, ui.container(
             ui.row({
-                ui.text(input_text, { size = 12, color = "primary" }),
+                ui.text(display_text, { size = 12, color = "primary" }),
                 ui.text("▌", { size = 12, color = "yellow" }),
             }, { spacing = 0, align = "center" }),
             { padding = { 2, 6 }, style = "prompt_bar" }
