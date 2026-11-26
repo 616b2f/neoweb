@@ -187,6 +187,25 @@ function _M.handle_key(w, key)
                     dialog.confirm(w)
                     return true
                 end
+            elseif cur.type == "picker" then
+                local count = #(cur.choices or {})
+                if key == "j" or key == "<Down>" or key == "<Tab>" or key == "<C-n>" then
+                    if count > 0 then
+                        cur.selected_index = ((cur.selected_index or 1) % count) + 1
+                    end
+                    return true
+                elseif key == "k" or key == "<Up>" or key == "<S-Tab>" or key == "<C-p>" then
+                    if count > 0 then
+                        cur.selected_index = ((cur.selected_index or 1) - 2) % count + 1
+                    end
+                    return true
+                elseif #key == 1 and key:match("^[1-9]$") then
+                    local idx = tonumber(key)
+                    if idx and idx <= count and dialog.select_index then
+                        dialog.select_index(w, idx)
+                    end
+                    return true
+                end
             elseif cur.type == "prompt" or cur.type == "pin" then
                 if key == "<BS>" or key == "<C-h>" then
                     local s = cur.input or ""

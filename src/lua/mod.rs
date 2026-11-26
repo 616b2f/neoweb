@@ -1147,24 +1147,33 @@ impl LuaRuntime {
     }
 
     pub fn show_dialog(&self, id: u64, kind: &crate::engine::DialogKind) {
-        let (dtype, message, default_val) = match kind {
-            crate::engine::DialogKind::Alert { message } => ("alert", message.as_str(), ""),
-            crate::engine::DialogKind::Confirm { message } => ("confirm", message.as_str(), ""),
+        let (dtype, message, default_val, choices): (&str, &str, &str, Vec<String>) = match kind {
+            crate::engine::DialogKind::Alert { message } => {
+                ("alert", message.as_str(), "", Vec::new())
+            }
+            crate::engine::DialogKind::Confirm { message } => {
+                ("confirm", message.as_str(), "", Vec::new())
+            }
             crate::engine::DialogKind::Prompt {
                 message,
                 default_value,
-            } => ("prompt", message.as_str(), default_value.as_str()),
-            crate::engine::DialogKind::Pin { message, .. } => ("pin", message.as_str(), ""),
+            } => ("prompt", message.as_str(), default_value.as_str(), Vec::new()),
+            crate::engine::DialogKind::Pin { message, .. } => {
+                ("pin", message.as_str(), "", Vec::new())
+            }
+            crate::engine::DialogKind::Picker {
+                message, choices, ..
+            } => ("picker", message.as_str(), "", choices.clone()),
         };
         let code = r#"
-            local id, dtype, message, default_val = ...
+            local id, dtype, message, default_val, choices = ...
             local dialog = package.loaded["dialog"] or require("dialog")
             if dialog and dialog.show then
-                dialog.show(w, id, dtype, message, default_val)
+                dialog.show(w, id, dtype, message, default_val, choices)
             end
         "#;
         if let Ok(func) = self.lua.load(code).into_function() {
-            let _ = func.call::<()>((id, dtype, message, default_val));
+            let _ = func.call::<()>((id, dtype, message, default_val, choices));
         }
     }
 

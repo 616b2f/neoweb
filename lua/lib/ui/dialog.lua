@@ -26,6 +26,9 @@ function _M.build(data, w)
     elseif dtype == "pin" then
         badge_text = "[PIN]"
         badge_color = "yellow"
+    elseif dtype == "picker" then
+        badge_text = "[WEBAUTHN]"
+        badge_color = "cyan"
     end
 
     local ok_cb = ui.register_callback(function()
@@ -41,6 +44,48 @@ function _M.build(data, w)
             d.cancel(w)
         end
     end)
+
+    if dtype == "picker" then
+        local col_children = {
+            ui.row({
+                ui.text(badge_text .. " ", { size = 12, color = badge_color }),
+                ui.text(data.message or "", { size = 12, color = "primary" }),
+                ui.space({ width = 12 }),
+                ui.button(
+                    ui.text(" Cancel (<Esc>) ", { size = 11, color = "primary" }),
+                    { callback_id = cancel_cb, style = "item_normal" }
+                ),
+            }, { spacing = 4, align = "center" }),
+        }
+        local choices = data.choices or {}
+        local sel = data.selected_index or 1
+        for i, label in ipairs(choices) do
+            local idx = i
+            local choice_cb = ui.register_callback(function()
+                local d = package.loaded["dialog"]
+                if d and d.select_index then
+                    d.select_index(w, idx)
+                end
+            end)
+            local is_sel = (i == sel)
+            table.insert(col_children, ui.button(
+                ui.text(tostring(label), {
+                    size = 12,
+                    color = is_sel and "yellow" or "primary",
+                }),
+                {
+                    callback_id = choice_cb,
+                    style = is_sel and "item_selected" or "item_normal",
+                    width = "fill",
+                }
+            ))
+        end
+        return ui.container(ui.column(col_children, { spacing = 4 }), {
+            padding = { 6, 10 },
+            width = "fill",
+            style = "dark",
+        })
+    end
 
     local row_children = {
         ui.text(badge_text .. " ", { size = 12, color = badge_color }),

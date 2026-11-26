@@ -8,7 +8,7 @@ local _M = {}
 _M.current = nil
 
 --- Show a JavaScript dialog request
-function _M.show(w, id, dtype, message, default_val)
+function _M.show(w, id, dtype, message, default_val, choices)
     w = w or _G.w
     _M.current = {
         id = id,
@@ -16,6 +16,8 @@ function _M.show(w, id, dtype, message, default_val)
         message = tostring(message or ""),
         default = tostring(default_val or ""),
         input = tostring(default_val or ""),
+        choices = choices or {},
+        selected_index = 1,
     }
 
     local modes = package.loaded["modes"] or require("modes")
@@ -53,7 +55,12 @@ function _M.confirm(w)
     end
 
     local cur = _M.current
-    local val = (cur.type == "prompt" or cur.type == "pin") and cur.input or nil
+    local val = nil
+    if cur.type == "prompt" or cur.type == "pin" then
+        val = cur.input
+    elseif cur.type == "picker" then
+        val = tostring(cur.selected_index or 1)
+    end
     cur.input = ""
 
     if w and w.confirm_dialog then
@@ -67,6 +74,19 @@ function _M.confirm(w)
     local modes = package.loaded["modes"]
     if modes and modes.get_mode and modes.get_mode() == "dialog" then
         modes.set_mode(w, "normal")
+    end
+end
+
+--- Select and confirm a specific 1-based choice in a picker dialog
+function _M.select_index(w, idx)
+    w = w or _G.w
+    if not _M.current or _M.current.type ~= "picker" then
+        return
+    end
+    local count = #(_M.current.choices or {})
+    if idx >= 1 and idx <= count then
+        _M.current.selected_index = idx
+        _M.confirm(w)
     end
 end
 

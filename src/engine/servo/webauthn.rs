@@ -394,6 +394,14 @@ pub struct WebAuthnAssertionResult {
     pub user_handle: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAuthnPickerChoice {
+    pub index: usize,
+    pub label: String,
+    pub detail: String,
+    pub driver_kind: String,
+}
+
 pub enum WebAuthnHardwareStatus {
     PresenceRequired,
     PinRequired {
@@ -405,6 +413,13 @@ pub enum WebAuthnHardwareStatus {
         responder: Box<dyn FnOnce(Zeroizing<String>) + Send>,
     },
     PinBlocked,
+    SelectionRequired {
+        rp_id: String,
+        origin: String,
+        prompt: String,
+        choices: Vec<WebAuthnPickerChoice>,
+        responder: Box<dyn FnOnce(Option<usize>) + Send>,
+    },
 }
 
 pub trait WebAuthnCancelHandle: Send + Sync {
@@ -412,6 +427,10 @@ pub trait WebAuthnCancelHandle: Send + Sync {
 }
 
 pub trait WebAuthnBackend: Send + Sync {
+    fn emits_selection_prompt(&self) -> bool {
+        false
+    }
+
     fn start_register(
         &self,
         timeout_ms: u64,
@@ -692,6 +711,19 @@ impl WebAuthnBackend for AuthenticatorRsBackend {
 }
 
 #[derive(Debug, Clone)]
+pub enum WebAuthnCeremonyRequest {
+    Create(WebAuthnRegisterRequest),
+    Get(WebAuthnSignRequest),
+}
+
+#[derive(Debug, Clone)]
+pub enum WebAuthnCeremonyPoll {
+    Pending,
+    Resolved(Value),
+    Rejected(WebAuthnError),
+}
+
+#[derive(Debug, Clone)]
 pub enum WebAuthnUiEvent {
     TouchRequired {
         rp_id: String,
@@ -704,6 +736,14 @@ pub enum WebAuthnUiEvent {
         retries_left: Option<u8>,
     },
     DismissPinDialog(u64),
+    PickerPrompt {
+        dialog_id: u64,
+        rp_id: String,
+        origin: String,
+        message: String,
+        choices: Vec<WebAuthnPickerChoice>,
+    },
+    DismissPickerDialog(u64),
     DismissTouchNotice,
 }
 
@@ -729,6 +769,8 @@ struct ActiveCeremony {
     cancel_handle: Option<Box<dyn WebAuthnCancelHandle>>,
     pin_dialog_id: Option<u64>,
     pin_responder: Option<Box<dyn FnOnce(Zeroizing<String>) + Send>>,
+    picker_dialog_id: Option<u64>,
+    picker_responder: Option<Box<dyn FnOnce(Option<usize>) + Send>>,
 }
 
 struct CoordinatorState {
@@ -767,7 +809,15 @@ impl WebAuthnCoordinator {
     }
 
     pub fn with_default_backend() -> Self {
-        Self::new(Arc::new(AuthenticatorRsBackend))
+        Self::new(Arc::new(
+            crate::engine::servo::webauthn_drivers::WebAuthnRouterBackend::default(),
+        ))
+    }
+
+    pub fn with_router(
+        router: Arc<crate::engine::servo::webauthn_drivers::WebAuthnRouterBackend>,
+    ) -> Self {
+        Self::new(router)
     }
 
     pub fn global() -> Arc<Self> {
@@ -844,6 +894,7 @@ impl WebAuthnCoordinator {
         err: WebAuthnError,
     ) {
         let mut cancel_handle = None;
+        let mut picker_responder = None;
         if let Ok(mut st) = self.state.lock() {
             let matches = st
                 .active_ceremony
@@ -853,11 +904,18 @@ impl WebAuthnCoordinator {
                 if let Some(mut active) = st.active_ceremony.take() {
                     active.cancelled.store(true, Ordering::SeqCst);
                     cancel_handle = active.cancel_handle.take();
+                    picker_responder = active.picker_responder.take();
                     if let Some(dlg_id) = active.pin_dialog_id {
                         st.ui_events
                             .entry(webview_id.to_string())
                             .or_default()
                             .push(WebAuthnUiEvent::DismissPinDialog(dlg_id));
+                    }
+                    if let Some(dlg_id) = active.picker_dialog_id {
+                        st.ui_events
+                            .entry(webview_id.to_string())
+                            .or_default()
+                            .push(WebAuthnUiEvent::DismissPickerDialog(dlg_id));
                     }
                     st.ui_events
                         .entry(webview_id.to_string())
@@ -870,6 +928,9 @@ impl WebAuthnCoordinator {
                     st.last_cancel_at = Some(Instant::now());
                 }
             }
+        }
+        if let Some(resp) = picker_responder {
+            resp(None);
         }
         if let Some(handle) = cancel_handle {
             handle.cancel();
@@ -919,6 +980,51 @@ impl WebAuthnCoordinator {
         };
         if let Some(wv_id) = target_wv {
             self.cancel_for_webview(&wv_id, true, WebAuthnError::not_allowed("PIN entry cancelled"));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn submit_picker_choice(&self, dialog_id: u64, choice: usize) -> bool {
+        let responder = {
+            let Ok(mut st) = self.state.lock() else {
+                return false;
+            };
+            let Some(active) = st.active_ceremony.as_mut() else {
+                return false;
+            };
+            if active.picker_dialog_id != Some(dialog_id) {
+                return false;
+            }
+            active.picker_dialog_id = None;
+            active.picker_responder.take()
+        };
+
+        if let Some(send_choice) = responder {
+            send_choice(Some(choice));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_picker(&self, dialog_id: u64) -> bool {
+        let target_wv = {
+            let Ok(st) = self.state.lock() else {
+                return false;
+            };
+            st.active_ceremony
+                .as_ref()
+                .filter(|c| c.picker_dialog_id == Some(dialog_id))
+                .map(|c| c.webview_id.clone())
+        };
+        if let Some(wv_id) = target_wv {
+            self.cancel_for_webview(
+                &wv_id,
+                true,
+                WebAuthnError::not_allowed("Authenticator selection cancelled"),
+            );
             true
         } else {
             false
@@ -1045,24 +1151,14 @@ impl WebAuthnCoordinator {
             }
         }
 
-        let ceremony_id = format!(
-            "wa-{}-{}",
-            NEXT_CEREMONY_SEQ.fetch_add(1, Ordering::Relaxed),
-            generate_csprng_token().unwrap_or_else(|_| "fallback".to_string())
-        );
-
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (status_tx, status_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-
-        let (rp_id, canonical_origin, timeout_ms, start_res) = match req {
+        let (ceremony_req, rp_id, canonical_origin, timeout_ms, client_data_json) = match req {
             RpcStartRequest::Create(create) => {
                 let (canonical_origin, rp_id) =
                     match validate_origin_and_rp_id(locked_origin, create.rp.id.as_deref()) {
                         Ok(v) => v,
                         Err(e) => return rpc_error(403, e.dom_name, &e.message),
                     };
-                let (_, client_data_hash) =
+                let (client_data_json, client_data_hash) =
                     match build_client_data(ClientDataType::Create, &create.challenge, &canonical_origin) {
                         Ok(v) => v,
                         Err(e) => return rpc_error(400, e.dom_name, &e.message),
@@ -1108,11 +1204,13 @@ impl WebAuthnCoordinator {
                     require_resident_key: auth_sel.require_resident_key.unwrap_or(false),
                 };
 
-                let res = self
-                    .backend
-                    .start_register_unified(timeout_ms, hw_req, status_tx, done_tx)
-                    .map(|h| (h, ClientDataType::Create, create.challenge));
-                (rp_id, canonical_origin, timeout_ms, res)
+                (
+                    WebAuthnCeremonyRequest::Create(hw_req),
+                    rp_id,
+                    canonical_origin,
+                    timeout_ms,
+                    client_data_json,
+                )
             }
             RpcStartRequest::Get(get) => {
                 let (canonical_origin, rp_id) =
@@ -1120,7 +1218,7 @@ impl WebAuthnCoordinator {
                         Ok(v) => v,
                         Err(e) => return rpc_error(403, e.dom_name, &e.message),
                     };
-                let (_, client_data_hash) =
+                let (client_data_json, client_data_hash) =
                     match build_client_data(ClientDataType::Get, &get.challenge, &canonical_origin) {
                         Ok(v) => v,
                         Err(e) => return rpc_error(400, e.dom_name, &e.message),
@@ -1143,34 +1241,70 @@ impl WebAuthnCoordinator {
                     allow_credentials,
                     user_verification: get.user_verification,
                 };
-                let res = self
-                    .backend
-                    .start_sign_unified(timeout_ms, hw_req, status_tx, done_tx)
-                    .map(|h| (h, ClientDataType::Get, get.challenge));
-                (rp_id, canonical_origin, timeout_ms, res)
+                (
+                    WebAuthnCeremonyRequest::Get(hw_req),
+                    rp_id,
+                    canonical_origin,
+                    timeout_ms,
+                    client_data_json,
+                )
             }
         };
 
-        let (cancel_handle, op_kind, challenge) = match start_res {
-            Ok(v) => v,
-            Err(e) => return rpc_error(400, e.dom_name, &e.message),
+        match self.start_ceremony(
+            webview_id,
+            &rp_id,
+            &canonical_origin,
+            timeout_ms,
+            ceremony_req,
+            &client_data_json,
+        ) {
+            Ok(ceremony_id) => (200, json!({ "ceremony_id": ceremony_id }).to_string()),
+            Err(e) => rpc_error(400, e.dom_name, &e.message),
+        }
+    }
+
+    /// Frontend-agnostic WebAuthn ceremony entry point.
+    ///
+    /// Both the `#13` top-frame JS polyfill RPC and future upstream Servo `WebViewDelegate`
+    /// credential hooks (`#38788`) dispatch through this method without touching the router
+    /// or authenticator drivers.
+    pub fn start_ceremony(
+        &self,
+        webview_id: &str,
+        rp_id: &str,
+        canonical_origin: &str,
+        timeout_ms: u64,
+        req: WebAuthnCeremonyRequest,
+        client_data_json: &[u8],
+    ) -> Result<String, WebAuthnError> {
+        let ceremony_id = format!(
+            "wa-{}-{}",
+            NEXT_CEREMONY_SEQ.fetch_add(1, Ordering::Relaxed),
+            generate_csprng_token().unwrap_or_else(|_| "fallback".to_string())
+        );
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (status_tx, status_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let cancel_handle = match req {
+            WebAuthnCeremonyRequest::Create(hw_req) => self
+                .backend
+                .start_register_unified(timeout_ms, hw_req, status_tx, done_tx)?,
+            WebAuthnCeremonyRequest::Get(hw_req) => self
+                .backend
+                .start_sign_unified(timeout_ms, hw_req, status_tx, done_tx)?,
         };
 
-        // Build authoritative clientDataJSON once for response assembly.
-        let (client_data_json, _) = match build_client_data(op_kind, &challenge, &canonical_origin) {
-            Ok(v) => v,
-            Err(e) => {
-                cancel_handle.cancel();
-                return rpc_error(400, e.dom_name, &e.message);
-            }
-        };
-        let client_data_b64 = URL_SAFE_NO_PAD.encode(&client_data_json);
-
+        let client_data_b64 = URL_SAFE_NO_PAD.encode(client_data_json);
+        let rp_id = rp_id.to_string();
+        let canonical_origin = canonical_origin.to_string();
         let wv_id_owned = webview_id.to_string();
         {
             let Ok(mut st) = self.state.lock() else {
                 cancel_handle.cancel();
-                return rpc_error(500, "UnknownError", "Coordinator lock poisoned");
+                return Err(WebAuthnError::unknown("Coordinator lock poisoned"));
             };
             st.ceremonies
                 .insert(ceremony_id.clone(), CeremonyOutcome::Pending);
@@ -1183,14 +1317,18 @@ impl WebAuthnCoordinator {
                 cancel_handle: Some(cancel_handle),
                 pin_dialog_id: None,
                 pin_responder: None,
+                picker_dialog_id: None,
+                picker_responder: None,
             });
-            st.ui_events
-                .entry(wv_id_owned.clone())
-                .or_default()
-                .push(WebAuthnUiEvent::TouchRequired {
-                    rp_id: rp_id.clone(),
-                    origin: canonical_origin.clone(),
-                });
+            if !self.backend.emits_selection_prompt() {
+                st.ui_events
+                    .entry(wv_id_owned.clone())
+                    .or_default()
+                    .push(WebAuthnUiEvent::TouchRequired {
+                        rp_id: rp_id.clone(),
+                        origin: canonical_origin.clone(),
+                    });
+            }
         }
 
         // Spawn non-blocking monitor thread for hardware status, timeout, and completion.
@@ -1248,6 +1386,12 @@ impl WebAuthnCoordinator {
                                             .or_default()
                                             .push(WebAuthnUiEvent::DismissPinDialog(dlg_id));
                                     }
+                                    if let Some(dlg_id) = active.picker_dialog_id {
+                                        st.ui_events
+                                            .entry(wv_id_owned.clone())
+                                            .or_default()
+                                            .push(WebAuthnUiEvent::DismissPickerDialog(dlg_id));
+                                    }
                                     st.ui_events
                                         .entry(wv_id_owned.clone())
                                         .or_default()
@@ -1260,6 +1404,30 @@ impl WebAuthnCoordinator {
                                     );
                                 }
                                 return;
+                            }
+                            WebAuthnHardwareStatus::SelectionRequired {
+                                rp_id: sel_rp_id,
+                                origin: sel_origin,
+                                prompt,
+                                choices,
+                                responder,
+                            } => {
+                                let dlg_id = NEXT_PIN_DIALOG_ID.fetch_add(1, Ordering::Relaxed);
+                                if let Some(active) = st.active_ceremony.as_mut()
+                                    && active.ceremony_id == cid_clone
+                                {
+                                    active.picker_dialog_id = Some(dlg_id);
+                                    active.picker_responder = Some(responder);
+                                    st.ui_events.entry(wv_id_owned.clone()).or_default().push(
+                                        WebAuthnUiEvent::PickerPrompt {
+                                            dialog_id: dlg_id,
+                                            rp_id: sel_rp_id,
+                                            origin: sel_origin,
+                                            message: prompt,
+                                            choices,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1274,6 +1442,12 @@ impl WebAuthnCoordinator {
                                         .entry(wv_id_owned.clone())
                                         .or_default()
                                         .push(WebAuthnUiEvent::DismissPinDialog(dlg_id));
+                                }
+                                if let Some(dlg_id) = active.picker_dialog_id {
+                                    st.ui_events
+                                        .entry(wv_id_owned.clone())
+                                        .or_default()
+                                        .push(WebAuthnUiEvent::DismissPickerDialog(dlg_id));
                                 }
                                 st.ui_events
                                     .entry(wv_id_owned.clone())
@@ -1330,6 +1504,12 @@ impl WebAuthnCoordinator {
                                             .or_default()
                                             .push(WebAuthnUiEvent::DismissPinDialog(dlg_id));
                                     }
+                                    if let Some(dlg_id) = active.picker_dialog_id {
+                                        st.ui_events
+                                            .entry(wv_id_owned.clone())
+                                            .or_default()
+                                            .push(WebAuthnUiEvent::DismissPickerDialog(dlg_id));
+                                    }
                                     st.ui_events
                                         .entry(wv_id_owned.clone())
                                         .or_default()
@@ -1353,7 +1533,27 @@ impl WebAuthnCoordinator {
             }
         });
 
-        (200, json!({ "ceremony_id": ceremony_id }).to_string())
+        Ok(ceremony_id)
+    }
+
+    pub fn poll_ceremony(&self, ceremony_id: &str) -> Option<WebAuthnCeremonyPoll> {
+        let Ok(mut st) = self.state.lock() else {
+            return Some(WebAuthnCeremonyPoll::Rejected(WebAuthnError::unknown(
+                "Coordinator lock poisoned",
+            )));
+        };
+        let outcome = st.ceremonies.get(ceremony_id).cloned()?;
+        match outcome {
+            CeremonyOutcome::Pending => Some(WebAuthnCeremonyPoll::Pending),
+            CeremonyOutcome::Resolved(cred) => {
+                st.ceremonies.remove(ceremony_id);
+                Some(WebAuthnCeremonyPoll::Resolved(cred))
+            }
+            CeremonyOutcome::Rejected(err) => {
+                st.ceremonies.remove(ceremony_id);
+                Some(WebAuthnCeremonyPoll::Rejected(err))
+            }
+        }
     }
 
     fn handle_rpc_poll(&self, json_bytes: &[u8]) -> (u16, String) {

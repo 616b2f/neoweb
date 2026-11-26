@@ -4975,6 +4975,7 @@ dependencies = [
  "iced_aw",
  "image",
  "mlua",
+ "p256",
  "percent-encoding",
  "publicsuffix",
  "raw-window-handle",
@@ -4992,6 +4993,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zbus",
  "zeroize",
 ]
 

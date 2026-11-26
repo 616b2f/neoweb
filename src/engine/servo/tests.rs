@@ -2285,6 +2285,356 @@ mod webauthn_behavioral_tests {
         assert!(lua_rt.get_dialog_view().is_none(), "PIN dialog must close and wipe after confirm");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    struct MockPortalTransport {
+        available: bool,
+        fail_with: Option<crate::engine::servo::webauthn_drivers::PortalError>,
+    }
+
+    impl crate::engine::servo::webauthn_drivers::PortalTransport for MockPortalTransport {
+        fn is_available(&self) -> bool {
+            self.available
+        }
+
+        fn make_credential(
+            &self,
+            _timeout_ms: u64,
+            _req: &WebAuthnRegisterRequest,
+        ) -> Result<WebAuthnAttestationResult, crate::engine::servo::webauthn_drivers::PortalError> {
+            if let Some(err) = &self.fail_with {
+                return Err(err.clone());
+            }
+            Ok(WebAuthnAttestationResult {
+                credential_id: b"portal-cred-1".to_vec(),
+                attestation_object: b"portal-att-1".to_vec(),
+            })
+        }
+
+        fn get_assertion(
+            &self,
+            _timeout_ms: u64,
+            _req: &WebAuthnSignRequest,
+        ) -> Result<WebAuthnAssertionResult, crate::engine::servo::webauthn_drivers::PortalError> {
+            if let Some(err) = &self.fail_with {
+                return Err(err.clone());
+            }
+            Ok(WebAuthnAssertionResult {
+                credential_id: b"portal-cred-1".to_vec(),
+                authenticator_data: b"portal-auth-1".to_vec(),
+                signature: b"portal-sig-1".to_vec(),
+                user_handle: Some(b"portal-user".to_vec()),
+            })
+        }
+    }
+
+    fn drain_until_picker(coord: &WebAuthnCoordinator, tab: &str) -> (u64, Vec<String>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            for ev in coord.drain_ui_events(tab) {
+                if let WebAuthnUiEvent::PickerPrompt {
+                    dialog_id,
+                    choices,
+                    ..
+                } = ev
+                {
+                    return (
+                        dialog_id,
+                        choices.into_iter().map(|c| c.label).collect(),
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Timed out waiting for PickerPrompt");
+    }
+
+    #[test]
+    fn test_webauthn_portal_success_and_service_unknown_fallback() {
+        use crate::engine::servo::webauthn_drivers::{
+            InMemorySecretStore, PortalError, WebAuthnRouterBackend,
+        };
+
+        // 1. Portal available & succeeds
+        let portal_ok = Arc::new(MockPortalTransport {
+            available: true,
+            fail_with: None,
+        });
+        let store = Arc::new(InMemorySecretStore::new(true));
+        let router_ok = Arc::new(WebAuthnRouterBackend::new(
+            portal_ok,
+            store.clone(),
+            Arc::new(MockWebAuthnBackend::default()),
+            false,
+        ));
+        let coord_ok = WebAuthnCoordinator::with_cooldown(router_ok, Duration::from_secs(2));
+        coord_ok.set_active_tab(Some("tab-p1"));
+        let tok = coord_ok
+            .issue_token_for_url("tab-p1", "https://portal.example.com")
+            .unwrap();
+        let payload = encode_payload(json!({
+            "op": "create",
+            "challenge": "AQID",
+            "rp": { "id": "portal.example.com", "name": "Portal" },
+            "user": { "id": "dTE", "name": "alice", "displayName": "Alice" },
+            "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }]
+        }));
+        let (s, body) = coord_ok.handle_rpc_request(
+            "tab-p1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://portal.example.com"),
+            Some(&tok),
+            Some(&payload),
+        );
+        assert_eq!(s, 200);
+        let cid = serde_json::from_str::<Value>(&body).unwrap()["ceremony_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (dlg_id, labels) = drain_until_picker(&coord_ok, "tab-p1");
+        assert!(labels[0].contains("Desktop Portal"));
+        assert!(coord_ok.submit_picker_choice(dlg_id, 1));
+        let res = poll_until_done(&coord_ok, "tab-p1", "https://portal.example.com", &tok, &cid);
+        assert_eq!(res["status"], "resolved");
+        assert_eq!(res["credential"]["id"], URL_SAFE_NO_PAD.encode(b"portal-cred-1"));
+
+        // 2. Portal returns ServiceUnknown -> automatic fallback to Software Passkey
+        let portal_err = Arc::new(MockPortalTransport {
+            available: true,
+            fail_with: Some(PortalError::Unavailable("ServiceUnknown".to_string())),
+        });
+        let router_fb = Arc::new(WebAuthnRouterBackend::new(
+            portal_err,
+            store.clone(),
+            Arc::new(MockWebAuthnBackend::default()),
+            false,
+        ));
+        let coord_fb = WebAuthnCoordinator::with_cooldown(router_fb, Duration::from_secs(2));
+        coord_fb.set_active_tab(Some("tab-p2"));
+        let tok2 = coord_fb
+            .issue_token_for_url("tab-p2", "https://portal.example.com")
+            .unwrap();
+        let (s2, body2) = coord_fb.handle_rpc_request(
+            "tab-p2",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://portal.example.com"),
+            Some(&tok2),
+            Some(&payload),
+        );
+        assert_eq!(s2, 200);
+        let cid2 = serde_json::from_str::<Value>(&body2).unwrap()["ceremony_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (dlg_id2, _) = drain_until_picker(&coord_fb, "tab-p2");
+        assert!(coord_fb.submit_picker_choice(dlg_id2, 1));
+        let res2 = poll_until_done(&coord_fb, "tab-p2", "https://portal.example.com", &tok2, &cid2);
+        assert_eq!(res2["status"], "resolved");
+        assert_ne!(res2["credential"]["id"], URL_SAFE_NO_PAD.encode(b"portal-cred-1"));
+    }
+
+    #[test]
+    fn test_webauthn_software_passkey_picker_multi_account_and_esc_cooldown() {
+        use crate::engine::servo::webauthn_drivers::{
+            InMemorySecretStore, SoftwarePasskeyDriver, WebAuthnRouterBackend,
+        };
+
+        let store = Arc::new(InMemorySecretStore::new(true));
+        let sw_driver = SoftwarePasskeyDriver::new(store.clone());
+
+        let alice = sw_driver
+            .create_passkey(&WebAuthnRegisterRequest {
+                client_data_hash: [1u8; 32],
+                rp_id: "accounts.example.com".to_string(),
+                rp_name: None,
+                origin: "https://accounts.example.com".to_string(),
+                user_id: b"uid-alice".to_vec(),
+                user_name: Some("alice@example.com".to_string()),
+                user_display_name: None,
+                pub_cred_params: vec![-7],
+                exclude_credentials: vec![],
+                user_verification: None,
+                resident_key: None,
+                require_resident_key: false,
+            })
+            .unwrap();
+        let bob = sw_driver
+            .create_passkey(&WebAuthnRegisterRequest {
+                client_data_hash: [2u8; 32],
+                rp_id: "accounts.example.com".to_string(),
+                rp_name: None,
+                origin: "https://accounts.example.com".to_string(),
+                user_id: b"uid-bob".to_vec(),
+                user_name: Some("bob@example.com".to_string()),
+                user_display_name: None,
+                pub_cred_params: vec![-7],
+                exclude_credentials: vec![],
+                user_verification: None,
+                resident_key: None,
+                require_resident_key: false,
+            })
+            .unwrap();
+
+        let portal_off = Arc::new(MockPortalTransport {
+            available: false,
+            fail_with: None,
+        });
+        let router = Arc::new(WebAuthnRouterBackend::new(
+            portal_off,
+            store,
+            Arc::new(MockWebAuthnBackend::default()),
+            false,
+        ));
+        let coord = WebAuthnCoordinator::with_cooldown(router, Duration::from_secs(2));
+        coord.set_active_tab(Some("tab-sw"));
+        let tok = coord
+            .issue_token_for_url("tab-sw", "https://accounts.example.com")
+            .unwrap();
+
+        // Start get ceremony: MUST prompt user via PickerPrompt (never silent)
+        let get_payload = encode_payload(json!({ "op": "get", "challenge": "AQID" }));
+        let (s, body) = coord.handle_rpc_request(
+            "tab-sw",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://accounts.example.com"),
+            Some(&tok),
+            Some(&get_payload),
+        );
+        assert_eq!(s, 200);
+        let cid = serde_json::from_str::<Value>(&body).unwrap()["ceremony_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (dlg_id, labels) = drain_until_picker(&coord, "tab-sw");
+        assert_eq!(labels.len(), 2);
+        assert!(labels[0].contains("alice@example.com"));
+        assert!(labels[1].contains("bob@example.com"));
+
+        // Select Bob (choice 2)
+        assert!(coord.submit_picker_choice(dlg_id, 2));
+        let res = poll_until_done(&coord, "tab-sw", "https://accounts.example.com", &tok, &cid);
+        assert_eq!(res["status"], "resolved");
+        assert_eq!(res["credential"]["id"], URL_SAFE_NO_PAD.encode(&bob.credential_id));
+        assert_ne!(res["credential"]["id"], URL_SAFE_NO_PAD.encode(&alice.credential_id));
+
+        // Start another get ceremony and cancel via <Esc> (cancel_picker) -> cooldown active
+        let (s2, body2) = coord.handle_rpc_request(
+            "tab-sw",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://accounts.example.com"),
+            Some(&tok),
+            Some(&get_payload),
+        );
+        assert_eq!(s2, 200);
+        let cid2 = serde_json::from_str::<Value>(&body2).unwrap()["ceremony_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (dlg_id2, _) = drain_until_picker(&coord, "tab-sw");
+        assert!(coord.cancel_picker(dlg_id2));
+        let res2 = poll_until_done(&coord, "tab-sw", "https://accounts.example.com", &tok, &cid2);
+        assert_eq!(res2["status"], "rejected");
+        assert_eq!(res2["error"], "NotAllowedError");
+
+        // Post-cancel cooldown rejects immediate retry with 429
+        let (s_cool, _) = coord.handle_rpc_request(
+            "tab-sw",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://accounts.example.com"),
+            Some(&tok),
+            Some(&get_payload),
+        );
+        assert_eq!(s_cool, 429);
+    }
+
+    #[test]
+    fn test_webauthn_lua_picker_dialog_selection_and_esc() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("neoweb_webauthn_picker_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let lua_tx = crate::lua::bridge::LuaSender::new(tx);
+        let bookmarks = Arc::new(Mutex::new(crate::bookmarks::BookmarkStore::new(Some(
+            temp_dir.join("Bookmarks"),
+        ))));
+        let storage = Arc::new(Mutex::new(
+            crate::storage::Storage::in_memory().expect("storage"),
+        ));
+        let lua_rt = crate::lua::LuaRuntime::new(lua_tx, bookmarks, storage).expect("Lua runtime");
+
+        lua_rt.show_dialog(
+            777,
+            &crate::engine::DialogKind::Picker {
+                message: "Sign in to example.com".to_string(),
+                rp_id: "example.com".to_string(),
+                origin: "https://example.com".to_string(),
+                choices: vec![
+                    "1: Software Passkey (alice)".to_string(),
+                    "2: Security Key (USB HID)".to_string(),
+                ],
+            },
+        );
+        let view = lua_rt.get_dialog_view().expect("Picker dialog view");
+        let rendered = format!("{view:?}");
+        assert!(rendered.contains("[WEBAUTHN]"));
+        assert!(rendered.contains("Software Passkey (alice)"));
+        assert!(rendered.contains("Security Key (USB HID)"));
+
+        // Navigate down with 'j' and confirm with <CR> -> selects choice "2"
+        assert!(lua_rt.handle_key("j"));
+        assert!(lua_rt.handle_key("<CR>"));
+        assert!(lua_rt.get_dialog_view().is_none());
+
+        let mut got_ok_2 = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::lua::LuaToRustMsg::DialogResponse {
+                id: 777,
+                response: crate::engine::DialogResponse::Ok(Some(v)),
+            } = msg
+                && v == "2"
+            {
+                got_ok_2 = true;
+            }
+        }
+        assert!(got_ok_2, "Expected DialogResponse::Ok(Some(\"2\"))");
+
+        // Open again and press <Esc> -> sends DialogResponse::Cancel
+        lua_rt.show_dialog(
+            778,
+            &crate::engine::DialogKind::Picker {
+                message: "Sign in to example.com".to_string(),
+                rp_id: "example.com".to_string(),
+                origin: "https://example.com".to_string(),
+                choices: vec!["1: Software Passkey (alice)".to_string()],
+            },
+        );
+        assert!(lua_rt.handle_key("<Esc>"));
+        assert!(lua_rt.get_dialog_view().is_none());
+
+        let mut got_cancel = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::lua::LuaToRustMsg::DialogResponse {
+                id: 778,
+                response: crate::engine::DialogResponse::Cancel,
+            } = msg
+            {
+                got_cancel = true;
+            }
+        }
+        assert!(got_cancel, "Expected DialogResponse::Cancel on <Esc>");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 
 

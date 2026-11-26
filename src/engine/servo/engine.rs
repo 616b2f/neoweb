@@ -1751,16 +1751,21 @@ impl WebEngine for ServoEngine {
 
     fn handle_dialog_response(&mut self, id: u64, response: DialogResponse) {
         match &response {
-            DialogResponse::Ok(Some(pin)) => {
+            DialogResponse::Ok(Some(val)) => {
                 if self
                     .webauthn
-                    .submit_pin(id, zeroize::Zeroizing::new(pin.clone()))
+                    .submit_pin(id, zeroize::Zeroizing::new(val.clone()))
+                {
+                    return;
+                }
+                if let Ok(choice_idx) = val.trim().parse::<usize>()
+                    && self.webauthn.submit_picker_choice(id, choice_idx)
                 {
                     return;
                 }
             }
             DialogResponse::Ok(None) | DialogResponse::Cancel => {
-                if self.webauthn.cancel_pin(id) {
+                if self.webauthn.cancel_pin(id) || self.webauthn.cancel_picker(id) {
                     return;
                 }
             }
@@ -2329,8 +2334,36 @@ impl WebEngine for ServoEngine {
                             },
                         }));
                     }
-                    crate::engine::servo::webauthn::WebAuthnUiEvent::DismissPinDialog(id) => {
+                    crate::engine::servo::webauthn::WebAuthnUiEvent::DismissPinDialog(id)
+                    | crate::engine::servo::webauthn::WebAuthnUiEvent::DismissPickerDialog(id) => {
                         self.events.push(EngineEvent::DialogDismissed(id));
+                    }
+                    crate::engine::servo::webauthn::WebAuthnUiEvent::PickerPrompt {
+                        dialog_id,
+                        rp_id,
+                        origin,
+                        message,
+                        choices,
+                    } => {
+                        let formatted_choices = choices
+                            .into_iter()
+                            .map(|c| {
+                                if c.detail.is_empty() {
+                                    format!("{}: {}", c.index, c.label)
+                                } else {
+                                    format!("{}: {} ({})", c.index, c.label, c.detail)
+                                }
+                            })
+                            .collect();
+                        self.events.push(EngineEvent::Dialog(DialogRequest {
+                            id: dialog_id,
+                            kind: DialogKind::Picker {
+                                message,
+                                rp_id,
+                                origin,
+                                choices: formatted_choices,
+                            },
+                        }));
                     }
                     crate::engine::servo::webauthn::WebAuthnUiEvent::DismissTouchNotice => {
                         self.events.push(EngineEvent::WebAuthnDismissed);

@@ -89,6 +89,12 @@ pub enum DialogKind {
         origin: String,
         retries_left: Option<u8>,
     },
+    Picker {
+        message: String,
+        rp_id: String,
+        origin: String,
+        choices: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
