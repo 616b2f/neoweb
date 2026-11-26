@@ -297,6 +297,30 @@ impl UserData for LuaWindow {
             Ok(())
         });
 
+        methods.add_method("formfill_trigger", |_, this, profile: Option<String>| {
+            this.sender.send(LuaToRustMsg::FormFillTrigger { profile });
+            Ok(())
+        });
+
+        methods.add_method(
+            "formfill_select_credential",
+            |_, this, (origin, id): (String, String)| {
+                this.sender
+                    .send(LuaToRustMsg::FormFillSelectCredential { origin, id });
+                Ok(())
+            },
+        );
+
+        methods.add_method("formfill_select_profile", |_, this, name: String| {
+            this.sender.send(LuaToRustMsg::FormFillSelectProfile { name });
+            Ok(())
+        });
+
+        methods.add_method("formfill_save", |_, this, ()| {
+            this.sender.send(LuaToRustMsg::FormFillSave);
+            Ok(())
+        });
+
         methods.add_method(
             "add_signal",
             |lua, _this, (name, func): (String, Function)| {
@@ -1203,6 +1227,83 @@ impl LuaRuntime {
         } else {
             None
         }
+    }
+
+    /// Show the formfill completion overlay in Lua with safe metadata only (never passwords).
+    pub fn show_formfill(
+        &self,
+        origin: &str,
+        candidates: &[crate::engine::servo::formfiller::FormFillCandidate],
+    ) {
+        let Ok(items_tbl) = self.lua.create_table() else {
+            return;
+        };
+        for (idx, c) in candidates.iter().enumerate() {
+            if let Ok(row) = self.lua.create_table() {
+                let _ = row.set("id", c.id.as_str());
+                let _ = row.set("kind", c.kind.as_str());
+                let _ = row.set("title", c.title.as_str());
+                let _ = row.set("description", c.description.as_str());
+                let _ = row.set("badge", c.badge.as_str());
+                let _ = items_tbl.set(idx + 1, row);
+            }
+        }
+        let code = r#"
+            local origin, items = ...
+            local ff = package.loaded["formfill"] or require("formfill")
+            if ff and ff.show then
+                ff.show(w, origin, items)
+            end
+        "#;
+        if let Ok(func) = self.lua.load(code).into_function() {
+            let _ = func.call::<()>((origin, items_tbl));
+        }
+    }
+
+    pub fn get_formfill_view(&self) -> Option<crate::ui::lua_view::LuaUiNode> {
+        let code = r#"
+            local ff = package.loaded["formfill"] or require("formfill")
+            if ff and ff.get_view then
+                return ff.get_view(w)
+            end
+            return nil
+        "#;
+        if let Ok(tbl) = self.lua.load(code).eval::<mlua::Table>() {
+            crate::ui::lua_view::LuaUiNode::from_lua(&tbl)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_lua_formfill_profiles(
+        &self,
+    ) -> Vec<crate::engine::servo::formfiller::UserProfile> {
+        let code = r#"
+            local ff = package.loaded["formfill"] or require("formfill")
+            if ff and ff.get_profiles then
+                return ff.get_profiles()
+            end
+            return {}
+        "#;
+        let Ok(tbl) = self.lua.load(code).eval::<mlua::Table>() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for pair in tbl.pairs::<mlua::Integer, mlua::Table>().flatten() {
+            let row = pair.1;
+            let name: String = row.get("name").unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            out.push(crate::engine::servo::formfiller::UserProfile {
+                name,
+                username: row.get("username").ok(),
+                email: row.get("email").ok(),
+                tel: row.get("tel").ok(),
+                address: row.get("address").ok(),
+            });
+        }
+        out
     }
 
     /// Query mandatory tab strip height from Lua without fallback.

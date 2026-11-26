@@ -42,6 +42,7 @@ pub struct NeowebApp {
     pub scale_factor: f32,
     pub viewport_bounds: iced::Rectangle,
     pub cookies: Vec<crate::engine::servo::WebDriverCookie>,
+    pub formfiller: crate::engine::servo::formfiller::FormFillerService,
 }
 
 impl NeowebApp {
@@ -110,6 +111,7 @@ impl NeowebApp {
             scale_factor: 1.0,
             viewport_bounds,
             cookies: Vec::new(),
+            formfiller: crate::engine::servo::formfiller::FormFillerService::default(),
         };
 
         let init_task = app.drain_lua_messages();
@@ -560,6 +562,104 @@ impl NeowebApp {
                     .handle_dialog_response(id, response);
                 Task::none()
             }
+            LuaToRustMsg::FormFillTrigger { profile } => {
+                self.handle_formfill_trigger(profile.as_deref());
+                Task::none()
+            }
+            LuaToRustMsg::FormFillSelectCredential { origin, id } => {
+                let engine = self.tabs.active_engine_mut();
+                match self.formfiller.fill_credential(engine, &origin, &id) {
+                    Ok(count) => self
+                        .lua_runtime
+                        .notify("info", &format!("Filled {count} field(s)")),
+                    Err(e) => self.lua_runtime.notify("warning", &e.to_string()),
+                }
+                Task::none()
+            }
+            LuaToRustMsg::FormFillSelectProfile { name } => {
+                let profiles = self.all_formfill_profiles();
+                if let Some(profile) = profiles.into_iter().find(|p| p.name == name) {
+                    let engine = self.tabs.active_engine_mut();
+                    match self.formfiller.fill_profile(engine, &profile) {
+                        Ok(count) => self.lua_runtime.notify(
+                            "info",
+                            &format!("Filled {count} field(s) from profile '{name}'"),
+                        ),
+                        Err(e) => self.lua_runtime.notify("warning", &e.to_string()),
+                    }
+                } else {
+                    self.lua_runtime
+                        .notify("warning", &format!("Profile not found: {name}"));
+                }
+                Task::none()
+            }
+            LuaToRustMsg::FormFillSave => {
+                let engine = self.tabs.active_engine_mut();
+                match self.formfiller.save_from_page(engine) {
+                    Ok(meta) => self.lua_runtime.notify(
+                        "info",
+                        &format!("Saved credentials for {} ({})", meta.origin, meta.username),
+                    ),
+                    Err(e) => self.lua_runtime.notify("warning", &e.to_string()),
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn all_formfill_profiles(&self) -> Vec<crate::engine::servo::formfiller::UserProfile> {
+        let mut profiles = crate::engine::servo::formfiller::load_default_profiles();
+        for p in self.lua_runtime.get_lua_formfill_profiles() {
+            if !profiles.iter().any(|existing| existing.name == p.name) {
+                profiles.push(p);
+            }
+        }
+        profiles
+    }
+
+    fn handle_formfill_trigger(&mut self, profile_arg: Option<&str>) {
+        let profiles = self.all_formfill_profiles();
+        if let Some(name) = profile_arg.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(profile) = profiles.into_iter().find(|p| p.name == name) {
+                let engine = self.tabs.active_engine_mut();
+                match self.formfiller.fill_profile(engine, &profile) {
+                    Ok(count) => self.lua_runtime.notify(
+                        "info",
+                        &format!("Filled {count} field(s) from profile '{name}'"),
+                    ),
+                    Err(e) => self.lua_runtime.notify("warning", &e.to_string()),
+                }
+            } else {
+                self.lua_runtime
+                    .notify("warning", &format!("Profile not found: {name}"));
+            }
+            return;
+        }
+
+        let engine = self.tabs.active_engine_mut();
+        let (origin, fields) = match self.formfiller.inspect_page(engine) {
+            Ok(res) => res,
+            Err(e) => {
+                self.lua_runtime.notify("warning", &e.to_string());
+                return;
+            }
+        };
+        if fields.is_empty() {
+            self.lua_runtime
+                .notify("warning", "No visible fillable form fields found on page");
+            return;
+        }
+        match self.formfiller.list_candidates(&origin, &profiles) {
+            Ok(candidates) if !candidates.is_empty() => {
+                self.lua_runtime.show_formfill(&origin, &candidates);
+            }
+            Ok(_) => {
+                self.lua_runtime
+                    .notify("info", &format!("No saved logins or profiles for {origin}"));
+            }
+            Err(e) => {
+                self.lua_runtime.notify("warning", &e.to_string());
+            }
         }
     }
 
@@ -632,14 +732,19 @@ impl NeowebApp {
                 status_bar
             };
 
-        // 5. Notifications & Dialogs: positioned above status/bottom bar
+        // 5. Notifications, Formfill & Dialogs: positioned above status/bottom bar
         let notification_view = self.lua_runtime.get_notification_view();
+        let formfill_view = self.lua_runtime.get_formfill_view();
         let dialog_view = self.lua_runtime.get_dialog_view();
 
         let mut layout = column![tab_strip, viewport];
 
         if let Some(notif_node) = notification_view {
             layout = layout.push(render_lua_node(&notif_node, Message::LuaUiCallback));
+        }
+
+        if let Some(ff_node) = formfill_view {
+            layout = layout.push(render_lua_node(&ff_node, Message::LuaUiCallback));
         }
 
         if let Some(dialog_node) = dialog_view {

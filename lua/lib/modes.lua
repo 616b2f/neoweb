@@ -146,11 +146,50 @@ function _M.handle_key(w, key)
             if current_mode == "search" and w and w.clear_search then
                 w:clear_search()
             end
-            if current_mode == "dialog" then
+            if current_mode == "formfill" then
+        local ff = package.loaded["formfill"]
+        if ff and ff.current then
+            local cur = ff.current
+            local count = #(cur.items or {})
+            if key == "<CR>" or key == "<Return>" then
+                ff.confirm(w)
+                return true
+            elseif key == "<Esc>" or key == "<Escape>" then
+                ff.cancel(w)
+                return true
+            elseif key == "j" or key == "<Down>" or key == "<Tab>" or key == "<C-n>" then
+                if count > 0 then
+                    cur.selected_index = ((cur.selected_index or 1) % count) + 1
+                end
+                return true
+            elseif key == "k" or key == "<Up>" or key == "<S-Tab>" or key == "<C-p>" then
+                if count > 0 then
+                    cur.selected_index = ((cur.selected_index or 1) - 2) % count + 1
+                end
+                return true
+            elseif #key == 1 and key:match("^[1-9]$") then
+                local idx = tonumber(key)
+                if idx and idx <= count and ff.select_index then
+                    ff.select_index(w, idx)
+                end
+                return true
+            end
+        end
+        return false
+    end
+
+    if current_mode == "dialog" then
                 local dialog = package.loaded["dialog"]
                 if dialog and dialog.cancel then
                     dialog.cancel(w)
                 end
+            end
+            if current_mode == "formfill" then
+                local ff = package.loaded["formfill"]
+                if ff and ff.cancel then
+                    ff.cancel(w)
+                end
+                return true
             end
             _M.set_mode(w, "normal")
             return true
@@ -161,6 +200,38 @@ function _M.handle_key(w, key)
     local mode_info = modes_table[current_mode]
     local is_modal = (mode_info and mode_info.modal_input) or false
     local is_passthrough = (mode_info and mode_info.passthrough) or false
+
+    if current_mode == "formfill" then
+        local ff = package.loaded["formfill"]
+        if ff and ff.current then
+            local cur = ff.current
+            local count = #(cur.items or {})
+            if key == "<CR>" or key == "<Return>" then
+                ff.confirm(w)
+                return true
+            elseif key == "<Esc>" or key == "<Escape>" then
+                ff.cancel(w)
+                return true
+            elseif key == "j" or key == "<Down>" or key == "<Tab>" or key == "<C-n>" then
+                if count > 0 then
+                    cur.selected_index = ((cur.selected_index or 1) % count) + 1
+                end
+                return true
+            elseif key == "k" or key == "<Up>" or key == "<S-Tab>" or key == "<C-p>" then
+                if count > 0 then
+                    cur.selected_index = ((cur.selected_index or 1) - 2) % count + 1
+                end
+                return true
+            elseif #key == 1 and key:match("^[1-9]$") then
+                local idx = tonumber(key)
+                if idx and idx <= count and ff.select_index then
+                    ff.select_index(w, idx)
+                end
+                return true
+            end
+        end
+        return false
+    end
 
     if current_mode == "dialog" then
         local dialog = package.loaded["dialog"]
@@ -441,6 +512,22 @@ _M.new_mode("dialog", {
         local dialog = package.loaded["dialog"]
         if dialog and dialog.current then
             dialog.cancel(w)
+        end
+    end,
+})
+
+_M.new_mode("formfill", {
+    description = "Form autofill candidate selection",
+    badge = { text = "FORMFILL", color = "cyan" },
+    modal_input = false,
+    enter = function (w)
+        prompt_text = ""
+    end,
+    leave = function (w)
+        prompt_text = ""
+        local ff = package.loaded["formfill"]
+        if ff and ff.current then
+            ff.current = nil
         end
     end,
 })

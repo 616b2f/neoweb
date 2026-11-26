@@ -81,6 +81,14 @@ modes.add_binds("normal", {
     { "N", "Find previous search match", function (w, count) for _ = 1, (count or 1) do w:search_next({ backward = not last_search_backward }) end end },
 })
 
+-- Insert Mode Bindings (checked before passthrough to webview)
+modes.add_binds("insert", {
+    { "<C-f>", "Trigger form autofill", function (w)
+        local ff = package.loaded["formfill"] or require("formfill")
+        ff.trigger(w)
+    end },
+})
+
 -- Command Mode Bindings (handled completely in Lua using Neovim key notation)
 modes.add_binds("command", {
     { "<CR>", "Execute command line", function (w)
@@ -398,6 +406,14 @@ modes.add_cmds({
         local name = arg and arg:match("^%s*(%S+)")
         session.save(w, name)
         luakit.quit()
+    end },
+    { "formfill", "Fill form with credential or profile (:formfill [profile])", function (w, arg)
+        local ff = package.loaded["formfill"] or require("formfill")
+        ff.trigger(w, arg)
+    end },
+    { "formfill-save", "Save visible login credentials to Secret Service", function (w)
+        local ff = package.loaded["formfill"] or require("formfill")
+        ff.save(w)
     end },
 })
 

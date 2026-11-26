@@ -1013,6 +1013,49 @@ impl ServoEngine {
             });
         }
     }
+
+    fn eval_js_inner(&mut self, script: &str) -> Result<String, String> {
+        if !self.is_about_page
+            && let Some(wv) = &self.webview
+        {
+            let result_slot: Arc<Mutex<Option<Result<String, String>>>> =
+                Arc::new(Mutex::new(None));
+            let slot_clone = result_slot.clone();
+            wv.evaluate_javascript(script, move |res| {
+                let mapped = match res {
+                    Ok(JSValue::String(s)) => Ok(s),
+                    Ok(JSValue::Number(n)) => Ok(n.to_string()),
+                    Ok(JSValue::Boolean(b)) => Ok(b.to_string()),
+                    Ok(JSValue::Null) | Ok(JSValue::Undefined) => Ok("null".to_string()),
+                    Ok(val) => Ok(format!("{val:?}")),
+                    Err(e) => Err(format!("{e:?}")),
+                };
+                if let Ok(mut lock) = slot_clone.lock() {
+                    *lock = Some(mapped);
+                }
+            });
+            for _ in 0..50 {
+                let _ = ServoHost::with(|host| {
+                    host.servo.spin_event_loop();
+                });
+                if let Ok(mut lock) = result_slot.lock()
+                    && let Some(res) = lock.take()
+                {
+                    return res;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if script.contains("document.title") {
+            Ok(self.title.clone())
+        } else if script.contains("document.location.href")
+            || script.contains("window.location.href")
+        {
+            Ok(self.uri.clone())
+        } else {
+            Ok("{}".to_string())
+        }
+    }
 }
 
 impl WebEngine for ServoEngine {
@@ -1396,46 +1439,11 @@ impl WebEngine for ServoEngine {
 
     fn eval_js(&mut self, script: &str) -> Result<String, String> {
         info!("Servo SpiderMonkey eval_js: {}", script);
-        if !self.is_about_page
-            && let Some(wv) = &self.webview
-        {
-            let result_slot: Arc<Mutex<Option<Result<String, String>>>> =
-                Arc::new(Mutex::new(None));
-            let slot_clone = result_slot.clone();
-            wv.evaluate_javascript(script, move |res| {
-                let mapped = match res {
-                    Ok(JSValue::String(s)) => Ok(s),
-                    Ok(JSValue::Number(n)) => Ok(n.to_string()),
-                    Ok(JSValue::Boolean(b)) => Ok(b.to_string()),
-                    Ok(JSValue::Null) | Ok(JSValue::Undefined) => Ok("null".to_string()),
-                    Ok(val) => Ok(format!("{val:?}")),
-                    Err(e) => Err(format!("{e:?}")),
-                };
-                if let Ok(mut lock) = slot_clone.lock() {
-                    *lock = Some(mapped);
-                }
-            });
-            for _ in 0..50 {
-                let _ = ServoHost::with(|host| {
-                    host.servo.spin_event_loop();
-                });
-                if let Ok(mut lock) = result_slot.lock()
-                    && let Some(res) = lock.take()
-                {
-                    return res;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-        if script.contains("document.title") {
-            Ok(self.title.clone())
-        } else if script.contains("document.location.href")
-            || script.contains("window.location.href")
-        {
-            Ok(self.uri.clone())
-        } else {
-            Ok("{}".to_string())
-        }
+        self.eval_js_inner(script)
+    }
+
+    fn eval_js_silent(&mut self, script: &str) -> Result<String, String> {
+        self.eval_js_inner(script)
     }
 
     fn eval_js_async(

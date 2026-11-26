@@ -163,6 +163,10 @@ pub trait WebEngine {
     fn zoom_level(&self) -> f32;
 
     fn eval_js(&mut self, script: &str) -> Result<String, String>;
+    /// Evaluate JavaScript without logging the script body (for secret/credential injection).
+    fn eval_js_silent(&mut self, script: &str) -> Result<String, String> {
+        self.eval_js(script)
+    }
     fn generate_hints(&self) -> Vec<HintItem>;
     fn follow_hint(&mut self, key: &str) -> Option<String>;
     fn activate_follow_mode(&mut self) {}

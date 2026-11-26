@@ -14,9 +14,11 @@ window.init(_G.w)
 local session = require("session")
 local downloads = require("downloads")
 local dialog = require("dialog")
+local formfill = require("formfill")
 if luakit then
     luakit.downloads = downloads
     luakit.dialog = dialog
+    luakit.formfill = formfill
 end
 
 -- Luakit Application Lifecycle Management

@@ -2635,6 +2635,185 @@ mod webauthn_behavioral_tests {
         assert!(got_cancel, "Expected DialogResponse::Cancel on <Esc>");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_formfiller_lua_commands_insert_keybind_and_safe_overlay_selection() {
+        use crate::engine::servo::formfiller::{
+            CredentialRecord, CredentialStore, FormFillerService, InMemoryCredentialStore,
+            UserProfile, load_profiles_from_path,
+        };
+        use zeroize::Zeroizing;
+
+        let temp_dir = std::env::temp_dir().join("neoweb_formfill_lua_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Verify non-secret profiles.json loading
+        let profiles_path = temp_dir.join("profiles.json");
+        std::fs::write(
+            &profiles_path,
+            r#"[{"name":"work","username":"alice.work","email":"alice@corp.example","tel":"+1-555-0100","address":"123 Main St"}]"#,
+        )
+        .unwrap();
+        let loaded_profiles = load_profiles_from_path(&profiles_path);
+        assert_eq!(loaded_profiles.len(), 1);
+        assert_eq!(loaded_profiles[0].name, "work");
+
+        // 2. Initialize LuaRuntime
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = crate::lua::LuaSender::new(tx);
+        let storage = Arc::new(Mutex::new(crate::storage::Storage::new(None).unwrap()));
+        let bookmarks = Arc::new(Mutex::new(crate::bookmarks::BookmarkStore::new(None)));
+        let lua_rt = crate::lua::LuaRuntime::with_config_dir(
+            sender,
+            bookmarks,
+            storage,
+            Some(temp_dir.clone()),
+        )
+        .unwrap();
+        lua_rt.load_init_script();
+
+        // Drain initial startup messages
+        while rx.try_recv().is_ok() {}
+
+        // 3. Verify <C-f> in insert mode triggers FormFillTrigger { profile: None }
+        lua_rt.set_mode("insert");
+        assert_eq!(lua_rt.get_mode(), "insert");
+        assert!(lua_rt.handle_key("<C-f>"));
+        let mut got_insert_trigger = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::lua::LuaToRustMsg::FormFillTrigger { profile: None } = msg {
+                got_insert_trigger = true;
+            }
+        }
+        assert!(got_insert_trigger, "Expected <C-f> in insert mode to send FormFillTrigger");
+
+        // 4. Verify :formfill work command sends FormFillTrigger { profile: Some("work") }
+        lua_rt.set_mode("normal");
+        assert!(lua_rt.handle_key(":"));
+        for ch in "formfill work".chars() {
+            let k = if ch == ' ' {
+                "<Space>".to_string()
+            } else {
+                ch.to_string()
+            };
+            assert!(lua_rt.handle_key(&k));
+        }
+        assert!(lua_rt.handle_key("<CR>"));
+        let mut got_profile_cmd = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::lua::LuaToRustMsg::FormFillTrigger {
+                profile: Some(ref p),
+            } = msg
+                && p == "work"
+            {
+                got_profile_cmd = true;
+            }
+        }
+        assert!(got_profile_cmd, "Expected :formfill work to send FormFillTrigger");
+
+        // 5. Verify :formfill-save command sends FormFillSave
+        assert!(lua_rt.handle_key(":"));
+        for ch in "formfill-save".chars() {
+            assert!(lua_rt.handle_key(&ch.to_string()));
+        }
+        assert!(lua_rt.handle_key("<CR>"));
+        let mut got_save_cmd = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::lua::LuaToRustMsg::FormFillSave = msg {
+                got_save_cmd = true;
+            }
+        }
+        assert!(got_save_cmd, "Expected :formfill-save to send FormFillSave");
+
+        // 6. Verify FormFillerService produces safe metadata candidates (zero plaintext passwords)
+        //    and ui/item_list.lua overlay renders without any password in Lua state or view.
+        let store = Arc::new(InMemoryCredentialStore::new(true));
+        let secret_pw = "ULTRA_SECRET_DO_NOT_LEAK_TO_LUA";
+        store
+            .save_credential(&CredentialRecord {
+                id: "cred-42".to_string(),
+                origin: "https://example.com".to_string(),
+                username: "alice@example.com".to_string(),
+                password: Zeroizing::new(secret_pw.to_string()),
+                created_at_epoch_s: 100,
+            })
+            .unwrap();
+        let svc = FormFillerService::new(store);
+        let candidates = svc
+            .list_candidates(
+                "https://example.com",
+                &[UserProfile {
+                    name: "personal".to_string(),
+                    email: Some("alice@personal.test".to_string()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), 2);
+
+        lua_rt.show_formfill("https://example.com", &candidates);
+        assert_eq!(lua_rt.get_mode(), "formfill");
+
+        let view_node = lua_rt.get_formfill_view().expect("Expected formfill overlay view");
+        let view_debug = format!("{view_node:?}");
+        assert!(view_debug.contains("alice@example.com"));
+        assert!(view_debug.contains("personal"));
+        assert!(
+            !view_debug.contains(secret_pw),
+            "Plaintext password must NEVER appear in Lua UI node"
+        );
+
+        let lua_dump = lua_rt
+            .eval_lua(
+                r#"
+                local ff = require("formfill")
+                local out = {}
+                for _, it in ipairs(ff.current.items) do
+                    for k, v in pairs(it) do
+                        table.insert(out, tostring(k) .. "=" .. tostring(v))
+                    end
+                end
+                return table.concat(out, ";")
+            "#,
+            )
+            .unwrap();
+        assert!(
+            !lua_dump.contains(secret_pw),
+            "Plaintext password must NEVER appear in Lua state"
+        );
+
+        // 7. Navigate overlay with j / <CR> and verify FormFillSelectProfile or FormFillSelectCredential
+        assert!(lua_rt.handle_key("j")); // move from index 1 (cred-42) to index 2 (personal)
+        assert!(lua_rt.handle_key("<CR>"));
+        assert!(lua_rt.get_formfill_view().is_none());
+        let mut got_profile_sel = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::lua::LuaToRustMsg::FormFillSelectProfile { ref name } = msg
+                && name == "personal"
+            {
+                got_profile_sel = true;
+            }
+        }
+        assert!(got_profile_sel, "Expected FormFillSelectProfile for 'personal'");
+
+        // 8. Re-open overlay and press '1' to select credential by id (no password in Lua->Rust msg)
+        lua_rt.show_formfill("https://example.com", &candidates);
+        assert!(lua_rt.handle_key("1"));
+        assert!(lua_rt.get_formfill_view().is_none());
+        let mut got_cred_sel = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::lua::LuaToRustMsg::FormFillSelectCredential { ref origin, ref id } = msg
+                && origin == "https://example.com"
+                && id == "cred-42"
+            {
+                got_cred_sel = true;
+            }
+        }
+        assert!(got_cred_sel, "Expected FormFillSelectCredential for 'cred-42'");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 
 

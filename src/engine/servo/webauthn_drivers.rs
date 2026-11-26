@@ -201,12 +201,8 @@ impl PortalTransport for DbusPortalTransport {
 // Driver C: Software Passkeys (ES256 / P-256) + Secret Service
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SecretStoreError {
-    Unavailable(String),
-    Io(String),
-    NotFound,
-}
+pub use super::secrets::SecretStoreError;
+use super::secrets::DbusSecretServiceClient;
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SoftwarePasskeyRecord {
@@ -250,91 +246,19 @@ pub trait SecretStore: Send + Sync {
 /// Never falls back to plaintext private key storage on disk if Secret Service is unavailable.
 pub struct DbusSecretServiceStore;
 
-impl DbusSecretServiceStore {
-    const DEST: &'static str = "org.freedesktop.secrets";
-    const SERVICE_PATH: &'static str = "/org/freedesktop/secrets";
-    const SERVICE_IFACE: &'static str = "org.freedesktop.Secret.Service";
-    const COLLECTION_PATH: &'static str = "/org/freedesktop/secrets/aliases/default";
-    const COLLECTION_IFACE: &'static str = "org.freedesktop.Secret.Collection";
-
-    fn open_session(
-        conn: &zbus::blocking::Connection,
-    ) -> Result<zbus::zvariant::OwnedObjectPath, SecretStoreError> {
-        let proxy = zbus::blocking::Proxy::new(
-            conn,
-            Self::DEST,
-            Self::SERVICE_PATH,
-            Self::SERVICE_IFACE,
-        )
-        .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-
-        let (_out, session): (zbus::zvariant::OwnedValue, zbus::zvariant::OwnedObjectPath) = proxy
-            .call("OpenSession", &("plain", zbus::zvariant::Value::from("")))
-            .map_err(|e| SecretStoreError::Unavailable(format!("Secret Service unavailable: {e}")))?;
-        Ok(session)
-    }
-}
-
 impl SecretStore for DbusSecretServiceStore {
     fn is_available(&self) -> bool {
-        let Ok(conn) = zbus::blocking::Connection::session() else {
-            return false;
-        };
-        let Ok(dbus_proxy) = zbus::blocking::Proxy::new(
-            &conn,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        ) else {
-            return false;
-        };
-        dbus_proxy
-            .call::<_, _, bool>("NameHasOwner", &(Self::DEST,))
-            .unwrap_or(false)
+        DbusSecretServiceClient::is_available()
     }
 
     fn list_passkeys(&self, rp_id: &str) -> Result<Vec<SoftwarePasskeyRecord>, SecretStoreError> {
-        let conn = zbus::blocking::Connection::session()
-            .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-        let session = Self::open_session(&conn)?;
-        let service = zbus::blocking::Proxy::new(
-            &conn,
-            Self::DEST,
-            Self::SERVICE_PATH,
-            Self::SERVICE_IFACE,
-        )
-        .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-
         let mut attrs = HashMap::new();
         attrs.insert("application", "neoweb-passkey");
         attrs.insert("rp_id", rp_id);
 
-        let (unlocked, _locked): (
-            Vec<zbus::zvariant::OwnedObjectPath>,
-            Vec<zbus::zvariant::OwnedObjectPath>,
-        ) = service
-            .call("SearchItems", &(attrs,))
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-
-        if unlocked.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let secrets: HashMap<
-            zbus::zvariant::OwnedObjectPath,
-            (
-                zbus::zvariant::OwnedObjectPath,
-                Vec<u8>,
-                Vec<u8>,
-                String,
-            ),
-        > = service
-            .call("GetSecrets", &(unlocked, session))
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-
+        let items = DbusSecretServiceClient::search_items(attrs)?;
         let mut out = Vec::new();
-        for (_path, (_sess, _params, value_bytes, _content_type)) in secrets {
-            let secret_bytes = Zeroizing::new(value_bytes);
+        for secret_bytes in items {
             if let Ok(rec) = serde_json::from_slice::<SoftwarePasskeyRecord>(&secret_bytes) {
                 out.push(rec);
             }
@@ -343,17 +267,6 @@ impl SecretStore for DbusSecretServiceStore {
     }
 
     fn save_passkey(&self, record: &SoftwarePasskeyRecord) -> Result<(), SecretStoreError> {
-        let conn = zbus::blocking::Connection::session()
-            .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-        let session = Self::open_session(&conn)?;
-        let collection = zbus::blocking::Proxy::new(
-            &conn,
-            Self::DEST,
-            Self::COLLECTION_PATH,
-            Self::COLLECTION_IFACE,
-        )
-        .map_err(|e| SecretStoreError::Unavailable(e.to_string()))?;
-
         let cred_b64 = URL_SAFE_NO_PAD.encode(&record.credential_id);
         let label = format!(
             "Neoweb Passkey: {} ({})",
@@ -366,34 +279,16 @@ impl SecretStore for DbusSecretServiceStore {
         attrs.insert("rp_id", record.rp_id.as_str());
         attrs.insert("credential_id", cred_b64.as_str());
 
-        let mut props: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-        props.insert(
-            "org.freedesktop.Secret.Item.Label",
-            zbus::zvariant::Value::from(label),
-        );
-        props.insert(
-            "org.freedesktop.Secret.Item.Attributes",
-            zbus::zvariant::Value::from(attrs),
-        );
-
         let json_bytes = Zeroizing::new(
             serde_json::to_vec(record).map_err(|e| SecretStoreError::Io(e.to_string()))?,
         );
-        let secret_tuple = (
-            session.as_ref(),
-            Vec::<u8>::new(),
+        DbusSecretServiceClient::create_item(
+            &label,
+            attrs,
             json_bytes.as_slice(),
             "application/json",
-        );
-
-        let (_item, _prompt): (
-            zbus::zvariant::OwnedObjectPath,
-            zbus::zvariant::OwnedObjectPath,
-        ) = collection
-            .call("CreateItem", &(props, secret_tuple, true))
-            .map_err(|e| SecretStoreError::Io(e.to_string()))?;
-
-        Ok(())
+            true,
+        )
     }
 
     fn update_sign_count(

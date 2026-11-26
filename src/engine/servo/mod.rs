@@ -3,10 +3,12 @@
 pub mod dampening;
 pub mod delegate;
 pub mod engine;
+pub mod formfiller;
 pub mod hints;
 pub mod host;
 pub mod polyfills;
 pub mod search;
+pub mod secrets;
 pub mod webauthn;
 pub mod webauthn_drivers;
 pub mod webdriver;

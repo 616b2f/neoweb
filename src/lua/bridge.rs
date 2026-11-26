@@ -39,6 +39,17 @@ pub enum LuaToRustMsg {
         id: u64,
         response: crate::engine::DialogResponse,
     },
+    FormFillTrigger {
+        profile: Option<String>,
+    },
+    FormFillSelectCredential {
+        origin: String,
+        id: String,
+    },
+    FormFillSelectProfile {
+        name: String,
+    },
+    FormFillSave,
 }
 
 #[derive(Clone)]
