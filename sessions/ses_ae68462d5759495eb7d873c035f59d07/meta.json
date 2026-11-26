@@ -1,0 +1,10 @@
+{
+  "id": "ses_ae68462d5759495eb7d873c035f59d07",
+  "created_at": "2026-11-26T19:58:01.276877411Z",
+  "author": "developer",
+  "model": "default-model",
+  "initial_prompt": "Working copy commit",
+  "lifecycle_status": "merged",
+  "git_commit_sha": "190c69c8132d6f220bd55b1f14b6fb0c3b9dcbeb",
+  "continued_from": "ses_8c37db59377143c187a8c6f5c76faa5d"
+}
