@@ -47,6 +47,7 @@ pub enum LuaToRustMsg {
         id: String,
     },
     FormFillSelectProfile {
+        origin: String,
         name: String,
     },
     FormFillSave,

@@ -16,6 +16,7 @@ pub struct ServoTabState {
     pub pending_url: Option<String>,
     pub pending_title: Option<String>,
     pub pending_status: Option<LoadStatus>,
+    pub needs_webauthn_reinject: bool,
     pub pending_favicon: Option<crate::engine::Favicon>,
     pub favicon_generation: u64,
     pub has_custom_favicon: bool,
@@ -81,6 +82,7 @@ impl WebViewDelegate for ServoTabDelegate {
         self.webauthn
             .invalidate_navigation(&webview.id().to_string());
         if let Ok(mut state) = self.state.lock() {
+            state.needs_webauthn_reinject = true;
             state.pending_url = Some(url.to_string());
         }
     }
@@ -92,11 +94,15 @@ impl WebViewDelegate for ServoTabDelegate {
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
-        if matches!(status, LoadStatus::Started) {
+        let is_started = matches!(status, LoadStatus::Started);
+        if is_started {
             self.webauthn
                 .invalidate_navigation(&webview.id().to_string());
         }
         if let Ok(mut state) = self.state.lock() {
+            if is_started {
+                state.needs_webauthn_reinject = true;
+            }
             state.pending_status = Some(status);
         }
         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {

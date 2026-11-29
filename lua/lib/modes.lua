@@ -277,7 +277,7 @@ function _M.handle_key(w, key)
                     end
                     return true
                 end
-            elseif cur.type == "prompt" or cur.type == "pin" then
+            elseif cur.type == "prompt" then
                 if key == "<BS>" or key == "<C-h>" then
                     local s = cur.input or ""
                     if #s > 0 then

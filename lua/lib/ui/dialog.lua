@@ -94,18 +94,7 @@ function _M.build(data, w)
 
     if dtype == "prompt" or dtype == "pin" then
         table.insert(row_children, ui.space({ width = 8 }))
-        local raw_input = data.input or ""
-        local display_text = raw_input
-        if dtype == "pin" then
-            local char_count = 0
-            for i = 1, #raw_input do
-                local b = raw_input:byte(i)
-                if b < 0x80 or b >= 0xC0 then
-                    char_count = char_count + 1
-                end
-            end
-            display_text = string.rep("●", char_count)
-        end
+        local display_text = (dtype == "pin") and (data.mask or "") or (data.input or "")
         table.insert(row_children, ui.container(
             ui.row({
                 ui.text(display_text, { size = 12, color = "primary" }),

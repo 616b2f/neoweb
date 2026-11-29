@@ -5,18 +5,23 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+aes = "0.8"
 arboard = "3.6.1"
 authenticator = { version = "0.5", default-features = false, features = ["crypto_rust"] }
 base64 = "0.22"
+cbc = "0.1"
+cipher = { version = "0.4", features = ["block-padding"] }
 directories = "6.0.0"
 dpi = "0.1"
 euclid = "0.22"
 getrandom = "0.2"
+hkdf = "0.12"
 http = "1"
 iced = { version = "0.14.0", features = ["tokio", "advanced", "canvas", "image", "wgpu"] }
 iced_aw = { version = "0.14.1", default-features = false, features = ["spinner"] }
 image = "0.25"
 mlua = { version = "0.12.2", features = ["luajit", "vendored", "async"] }
+num-bigint = "0.4"
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "sha256"] }
 percent-encoding = "2.3"
 publicsuffix = "2"

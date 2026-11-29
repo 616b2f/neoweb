@@ -25,6 +25,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormFillError {
     IneligibleOrigin(String),
+    OriginMismatch {
+        expected: String,
+        actual: String,
+    },
     CrossOriginFormAction {
         page_origin: String,
         action_origin: String,
@@ -42,6 +46,10 @@ impl fmt::Display for FormFillError {
             Self::IneligibleOrigin(origin) => {
                 write!(f, "Formfill blocked on ineligible origin: {origin}")
             }
+            Self::OriginMismatch { expected, actual } => write!(
+                f,
+                "Formfill blocked: active origin '{actual}' does not match '{expected}'"
+            ),
             Self::CrossOriginFormAction {
                 page_origin,
                 action_origin,
@@ -460,20 +468,73 @@ pub fn validate_inspected_fields(
 /// Never defines `window.__neoweb_*` globals or logs any form data.
 pub fn build_inspect_forms_script() -> &'static str {
     r#"(function() {
-  var inputs = document.querySelectorAll('input, textarea, select');
+  var fnCall = Function.prototype.call;
+  var call = fnCall.bind(fnCall);
+  var getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  var defineProp = Object.defineProperty;
+  var UrlCtor = URL;
+  var jsonStringify = JSON.stringify;
+  var getComputedStyleFn = window.getComputedStyle;
+  var docQuerySelectorAll = document.querySelectorAll;
+  var getAttr = Element.prototype.getAttribute;
+  var getRect = Element.prototype.getBoundingClientRect;
+  var docBaseUri = document.baseURI || window.location.href;
+  var pageOrigin = window.location.origin;
+
+  function isVisible(el) {
+    var rect = call(getRect, el);
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    var style = getComputedStyleFn(el);
+    if (!style || style.visibility === 'hidden' || style.display === 'none') return false;
+    if (style.opacity === '0' || parseFloat(style.opacity) === 0) return false;
+    if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(100%)') return false;
+    return true;
+  }
+
+  function resolveFormTarget(form) {
+    if (!form) return null;
+    var resolvedAction = null;
+    var rawAction = call(getAttr, form, 'action');
+    if (rawAction && rawAction.trim() !== '') {
+      try {
+        resolvedAction = new UrlCtor(rawAction, docBaseUri).href;
+      } catch (_e) {
+        return rawAction;
+      }
+    }
+    var elems = form.elements;
+    if (elems) {
+      for (var k = 0; k < elems.length; k++) {
+        var ctrl = elems[k];
+        var tag = ctrl.tagName;
+        if (tag !== 'BUTTON' && tag !== 'INPUT') continue;
+        var rawFa = call(getAttr, ctrl, 'formaction');
+        if (rawFa && rawFa.trim() !== '') {
+          try {
+            var resolvedFa = new UrlCtor(rawFa, docBaseUri);
+            if (resolvedFa.origin !== pageOrigin) return resolvedFa.href;
+          } catch (_e) {
+            return rawFa;
+          }
+        }
+      }
+    }
+    return resolvedAction;
+  }
+
+  var inputs = call(docQuerySelectorAll, document, 'input, textarea, select');
   var out = [];
   for (var i = 0; i < inputs.length; i++) {
     var el = inputs[i];
     if (el.disabled || el.readOnly) continue;
-    var t = (el.getAttribute('type') || el.type || 'text').toLowerCase();
+    var t = (call(getAttr, el, 'type') || el.type || 'text').toLowerCase();
     if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'reset' || t === 'image' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
-    var rect = el.getBoundingClientRect();
-    var style = window.getComputedStyle(el);
-    if (!rect || rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none') continue;
-    var ac = (el.getAttribute('autocomplete') || '').toLowerCase().trim();
-    var name = (el.getAttribute('name') || '').toLowerCase();
-    var id = (el.getAttribute('id') || '').toLowerCase();
-    var ph = (el.getAttribute('placeholder') || '').toLowerCase();
+    if (!isVisible(el)) continue;
+    var rect = call(getRect, el);
+    var ac = (call(getAttr, el, 'autocomplete') || '').toLowerCase().trim();
+    var name = (call(getAttr, el, 'name') || '').toLowerCase();
+    var id = (call(getAttr, el, 'id') || '').toLowerCase();
+    var ph = (call(getAttr, el, 'placeholder') || '').toLowerCase();
     var hint = ac + ' ' + name + ' ' + id + ' ' + ph;
     var kind = null;
     if (ac.indexOf('one-time-code') !== -1 || /\b(otp|totp|2fa|mfa|passcode)\b/.test(hint)) {
@@ -492,13 +553,13 @@ pub fn build_inspect_forms_script() -> &'static str {
       }
     }
     if (!kind) continue;
-    var formAction = el.form ? (el.form.getAttribute('action') || el.form.action || null) : null;
+    var formAction = resolveFormTarget(el.form);
     out.push({
       index: i,
       kind: kind,
       autocomplete: ac,
-      name: el.getAttribute('name') || '',
-      id: el.getAttribute('id') || '',
+      name: call(getAttr, el, 'name') || '',
+      id: call(getAttr, el, 'id') || '',
       input_type: t,
       form_action: formAction,
       x: rect.x,
@@ -507,40 +568,90 @@ pub fn build_inspect_forms_script() -> &'static str {
       height: rect.height
     });
   }
-  return JSON.stringify(out);
+  return jsonStringify(out);
 })()"#
 }
 
 /// Build the pure-IIFE credential extraction script for `:formfill-save`.
 pub fn build_extract_credentials_script() -> &'static str {
     r#"(function() {
-  var inputs = document.querySelectorAll('input');
+  var fnCall = Function.prototype.call;
+  var call = fnCall.bind(fnCall);
+  var UrlCtor = URL;
+  var jsonStringify = JSON.stringify;
+  var getComputedStyleFn = window.getComputedStyle;
+  var docQuerySelectorAll = document.querySelectorAll;
+  var getAttr = Element.prototype.getAttribute;
+  var getRect = Element.prototype.getBoundingClientRect;
+  var docBaseUri = document.baseURI || window.location.href;
+  var pageOrigin = window.location.origin;
+
+  function isVisible(el) {
+    var rect = call(getRect, el);
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    var style = getComputedStyleFn(el);
+    if (!style || style.visibility === 'hidden' || style.display === 'none') return false;
+    if (style.opacity === '0' || parseFloat(style.opacity) === 0) return false;
+    if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(100%)') return false;
+    return true;
+  }
+
+  function resolveFormTarget(form) {
+    if (!form) return null;
+    var resolvedAction = null;
+    var rawAction = call(getAttr, form, 'action');
+    if (rawAction && rawAction.trim() !== '') {
+      try {
+        resolvedAction = new UrlCtor(rawAction, docBaseUri).href;
+      } catch (_e) {
+        return rawAction;
+      }
+    }
+    var elems = form.elements;
+    if (elems) {
+      for (var k = 0; k < elems.length; k++) {
+        var ctrl = elems[k];
+        var tag = ctrl.tagName;
+        if (tag !== 'BUTTON' && tag !== 'INPUT') continue;
+        var rawFa = call(getAttr, ctrl, 'formaction');
+        if (rawFa && rawFa.trim() !== '') {
+          try {
+            var resolvedFa = new UrlCtor(rawFa, docBaseUri);
+            if (resolvedFa.origin !== pageOrigin) return resolvedFa.href;
+          } catch (_e) {
+            return rawFa;
+          }
+        }
+      }
+    }
+    return resolvedAction;
+  }
+
+  var inputs = call(docQuerySelectorAll, document, 'input');
   var username = '';
   var password = '';
   var formAction = null;
   for (var i = 0; i < inputs.length; i++) {
     var el = inputs[i];
     if (el.disabled || el.readOnly) continue;
-    var rect = el.getBoundingClientRect();
-    var style = window.getComputedStyle(el);
-    if (!rect || rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none') continue;
-    var t = (el.getAttribute('type') || el.type || 'text').toLowerCase();
-    var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-    var name = (el.getAttribute('name') || '').toLowerCase();
-    var id = (el.getAttribute('id') || '').toLowerCase();
+    if (!isVisible(el)) continue;
+    var t = (call(getAttr, el, 'type') || el.type || 'text').toLowerCase();
+    var ac = (call(getAttr, el, 'autocomplete') || '').toLowerCase();
+    var name = (call(getAttr, el, 'name') || '').toLowerCase();
+    var id = (call(getAttr, el, 'id') || '').toLowerCase();
     var val = el.value || '';
     if (!val) continue;
     if (t === 'password' && !password) {
       password = val;
-      if (el.form) formAction = el.form.getAttribute('action') || el.form.action || null;
+      if (el.form) formAction = resolveFormTarget(el.form);
     } else if ((t === 'email' || t === 'text') && !username) {
       if (t === 'email' || ac.indexOf('username') !== -1 || ac.indexOf('email') !== -1 || /(user|login|mail|account)/.test(name + ' ' + id)) {
         username = val;
-        if (el.form && !formAction) formAction = el.form.getAttribute('action') || el.form.action || null;
+        if (el.form && !formAction) formAction = resolveFormTarget(el.form);
       }
     }
   }
-  return JSON.stringify({ username: username, password: password, form_action: formAction });
+  return jsonStringify({ username: username, password: password, form_action: formAction });
 })()"#
 }
 
@@ -590,35 +701,82 @@ pub fn build_fill_script(
     let payload_str = payload_json.as_str();
     Ok(format!(
         r#"(function() {{
+  var fnCall = Function.prototype.call;
+  var call = fnCall.bind(fnCall);
+  var getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  var defineProp = Object.defineProperty;
+  var EventCtor = Event;
+  var UrlCtor = URL;
+  var getComputedStyleFn = window.getComputedStyle;
+  var docQuerySelectorAll = document.querySelectorAll;
+  var getAttr = Element.prototype.getAttribute;
+  var getRect = Element.prototype.getBoundingClientRect;
+  var dispatchEv = EventTarget.prototype.dispatchEvent;
+  var docBaseUri = document.baseURI || window.location.href;
   var expectedOrigin = {origin_json};
   if (window.location.origin !== expectedOrigin) return '0';
   var entries = {payload_str};
-  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  var inputs = document.querySelectorAll('input, textarea');
+  var inputDesc = getOwnPropDesc(HTMLInputElement.prototype, 'value');
+  var inputSetter = inputDesc && inputDesc.set;
+  var textareaDesc = typeof HTMLTextAreaElement !== 'undefined'
+    ? getOwnPropDesc(HTMLTextAreaElement.prototype, 'value')
+    : null;
+  var textareaSetter = textareaDesc && textareaDesc.set;
+  var inputs = call(docQuerySelectorAll, document, 'input, textarea');
   var filled = 0;
+
+  function isVisible(el) {{
+    var rect = call(getRect, el);
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    var style = getComputedStyleFn(el);
+    if (!style || style.visibility === 'hidden' || style.display === 'none') return false;
+    if (style.opacity === '0' || parseFloat(style.opacity) === 0) return false;
+    if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(100%)') return false;
+    return true;
+  }}
+
+  function formTargetsSameOrigin(form) {{
+    if (!form) return true;
+    var rawAction = call(getAttr, form, 'action');
+    if (rawAction && rawAction.trim() !== '') {{
+      try {{
+        var resolved = new UrlCtor(rawAction, docBaseUri);
+        if (resolved.origin !== expectedOrigin) return false;
+      }} catch (_e) {{
+        return false;
+      }}
+    }}
+    var elems = form.elements;
+    if (elems) {{
+      for (var k = 0; k < elems.length; k++) {{
+        var ctrl = elems[k];
+        var tag = ctrl.tagName;
+        if (tag !== 'BUTTON' && tag !== 'INPUT') continue;
+        var rawFa = call(getAttr, ctrl, 'formaction');
+        if (rawFa && rawFa.trim() !== '') {{
+          try {{
+            var resolvedFa = new UrlCtor(rawFa, docBaseUri);
+            if (resolvedFa.origin !== expectedOrigin) return false;
+          }} catch (_e) {{
+            return false;
+          }}
+        }}
+      }}
+    }}
+    return true;
+  }}
+
   for (var eIdx = 0; eIdx < entries.length; eIdx++) {{
     var entry = entries[eIdx];
     for (var i = 0; i < inputs.length; i++) {{
       var el = inputs[i];
       if (el.disabled || el.readOnly) continue;
-      var rect = el.getBoundingClientRect();
-      var style = window.getComputedStyle(el);
-      if (!rect || rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none') continue;
-      if (el.form) {{
-        var rawAction = el.form.getAttribute('action');
-        if (rawAction && rawAction.trim() !== '') {{
-          try {{
-            var resolved = new URL(rawAction, window.location.href);
-            if (resolved.origin !== expectedOrigin) continue;
-          }} catch (_e) {{
-            continue;
-          }}
-        }}
-      }}
-      var t = (el.getAttribute('type') || el.type || 'text').toLowerCase();
-      var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-      var name = (el.getAttribute('name') || '').toLowerCase();
-      var id = (el.getAttribute('id') || '').toLowerCase();
+      if (!isVisible(el)) continue;
+      if (!formTargetsSameOrigin(el.form)) continue;
+      var t = (call(getAttr, el, 'type') || el.type || 'text').toLowerCase();
+      var ac = (call(getAttr, el, 'autocomplete') || '').toLowerCase();
+      var name = (call(getAttr, el, 'name') || '').toLowerCase();
+      var id = (call(getAttr, el, 'id') || '').toLowerCase();
       var hint = ac + ' ' + name + ' ' + id;
       var match = false;
       if (entry.kind === 'password' && (t === 'password' || ac.indexOf('password') !== -1)) match = true;
@@ -628,9 +786,11 @@ pub fn build_fill_script(
       else if (entry.kind === 'address' && (ac.indexOf('address') !== -1 || ac.indexOf('postal') !== -1 || /\b(address|street|city|zip|postal)\b/.test(hint))) match = true;
       else if (entry.kind === 'one-time-code' && (ac.indexOf('one-time-code') !== -1 || /\b(otp|totp|2fa|mfa|passcode)\b/.test(hint))) match = true;
       if (match) {{
-        setter.call(el, entry.value);
-        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        var activeSetter = (el.tagName === 'TEXTAREA' && textareaSetter) ? textareaSetter : inputSetter;
+        if (!activeSetter) continue;
+        call(activeSetter, el, entry.value);
+        call(dispatchEv, el, new EventCtor('input', {{ bubbles: true }}));
+        call(dispatchEv, el, new EventCtor('change', {{ bubbles: true }}));
         filled++;
         break;
       }}
@@ -796,8 +956,17 @@ impl FormFillerService {
         &self,
         engine: &mut dyn WebEngine,
         profile: &UserProfile,
+        expected_origin: Option<&str>,
     ) -> Result<usize, FormFillError> {
         let current_origin = verify_eligible_origin(engine.uri())?;
+        if let Some(exp) = expected_origin
+            && exp != current_origin
+        {
+            return Err(FormFillError::OriginMismatch {
+                expected: exp.to_string(),
+                actual: current_origin,
+            });
+        }
         let (_origin, fields) = self.inspect_page(engine)?;
         if fields.is_empty() {
             return Err(FormFillError::NoFillableFields);
@@ -863,9 +1032,21 @@ impl FormFillerService {
             return Err(FormFillError::NoFillableFields);
         }
 
-        let mut id_bytes = [0u8; 12];
-        let _ = getrandom::getrandom(&mut id_bytes);
-        let id = URL_SAFE_NO_PAD.encode(id_bytes);
+        let existing = self.store.list_for_origin(&origin)?;
+        let id = if let Some(found) = existing
+            .into_iter()
+            .find(|meta| meta.username == extracted.username)
+        {
+            found.id
+        } else {
+            let mut id_bytes = [0u8; 12];
+            getrandom::getrandom(&mut id_bytes).map_err(|e| {
+                FormFillError::SecretStore(SecretStoreError::Io(format!(
+                    "CSPRNG failure: {e}"
+                )))
+            })?;
+            URL_SAFE_NO_PAD.encode(id_bytes)
+        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1075,8 +1256,8 @@ mod tests {
         ];
         let script = build_fill_script(&assignments, "https://example.com").unwrap();
         assert!(script.contains("HTMLInputElement.prototype"));
-        assert!(script.contains("new Event('input'"));
-        assert!(script.contains("new Event('change'"));
+        assert!(script.contains("new EventCtor('input'"));
+        assert!(script.contains("new EventCtor('change'"));
         assert!(!script.contains("console.log"));
         assert!(!script.contains("window.__neoweb_"));
 
@@ -1119,5 +1300,75 @@ mod tests {
         assert!(ok_engine.logged_scripts.is_empty());
         let injected = ok_engine.last_silent_script.unwrap();
         assert!(injected.contains("hunter2"));
+    }
+
+    #[test]
+    fn test_save_from_page_deduplicates_by_origin_and_username() {
+        let store = Arc::new(InMemoryCredentialStore::new(true));
+        let svc = FormFillerService::new(store.clone());
+
+        let mut engine = MockFormEngine::new("https://app.example.com/login", "[]");
+        engine.extract_json =
+            r#"{"username":"alice","password":"old-password","form_action":"/login"}"#.to_string();
+        let meta1 = svc.save_from_page(&mut engine).expect("first save");
+
+        engine.extract_json =
+            r#"{"username":"alice","password":"new-password","form_action":"/login"}"#.to_string();
+        let meta2 = svc.save_from_page(&mut engine).expect("second save");
+
+        assert_eq!(meta1.id, meta2.id);
+        let listed = store
+            .list_for_origin("https://app.example.com")
+            .expect("list_for_origin");
+        assert_eq!(listed.len(), 1);
+        let stored = store
+            .get_credential("https://app.example.com", &meta1.id)
+            .expect("get_credential");
+        assert_eq!(stored.password.as_str(), "new-password");
+    }
+
+    #[test]
+    fn test_formfiller_scripts_harden_formaction_baseuri_textarea_opacity_and_primordials() {
+        let inspect = build_inspect_forms_script();
+        assert!(inspect.contains("formaction"));
+        assert!(inspect.contains("document.baseURI"));
+        assert!(inspect.contains("style.opacity === '0'"));
+        assert!(inspect.contains("style.clip"));
+        assert!(inspect.contains("Function.prototype.call"));
+
+        let assignments = vec![FieldAssignment {
+            kind: FieldKind::Address,
+            value: Zeroizing::new("123 Main St".to_string()),
+        }];
+        let fill = build_fill_script(&assignments, "https://example.com").unwrap();
+        assert!(fill.contains("formaction"));
+        assert!(fill.contains("document.baseURI"));
+        assert!(fill.contains("HTMLTextAreaElement.prototype"));
+        assert!(fill.contains("el.tagName === 'TEXTAREA'"));
+        assert!(fill.contains("style.opacity === '0'"));
+        assert!(fill.contains("style.clip"));
+        assert!(fill.contains("Function.prototype.call"));
+        assert!(fill.contains("Object.getOwnPropertyDescriptor"));
+        assert!(fill.contains("Object.defineProperty"));
+        assert!(fill.contains("Event"));
+    }
+
+    #[test]
+    fn test_fill_profile_rejects_origin_mismatch() {
+        let store = Arc::new(InMemoryCredentialStore::new(true));
+        let svc = FormFillerService::new(store);
+        let mut engine = MockFormEngine::new(
+            "https://other.example/login",
+            r#"[{"index":0,"kind":"email","autocomplete":"email","name":"email","id":"email","input_type":"email","form_action":null,"x":10,"y":10,"width":100,"height":20}]"#,
+        );
+        let profile = UserProfile {
+            name: "work".to_string(),
+            username: None,
+            email: Some("alice@example.com".to_string()),
+            tel: None,
+            address: None,
+        };
+        let res = svc.fill_profile(&mut engine, &profile, Some("https://expected.example"));
+        assert!(matches!(res, Err(FormFillError::OriginMismatch { .. })));
     }
 }

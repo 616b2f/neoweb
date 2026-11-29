@@ -185,6 +185,9 @@ pub trait WebEngine {
         None
     }
     fn handle_dialog_response(&mut self, _id: u64, _response: DialogResponse) {}
+    fn submit_webauthn_pin(&mut self, _id: u64, _pin: zeroize::Zeroizing<String>) -> bool {
+        false
+    }
     fn cancel_webauthn(&mut self) {}
 
     fn resize(&mut self, _width: u32, _height: u32) {}

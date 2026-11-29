@@ -7,15 +7,26 @@ local _M = {}
 
 _M.current = nil
 
+--- Returns true when a trusted WebAuthn security modal (PIN or Picker) is active
+function _M.has_active_webauthn_modal()
+    return _M.current ~= nil and (_M.current.type == "pin" or _M.current.type == "picker")
+end
+
 --- Show a JavaScript dialog request
 function _M.show(w, id, dtype, message, default_val, choices)
     w = w or _G.w
+    dtype = dtype or "alert"
+    -- Trusted WebAuthn modals cannot be clobbered by untrusted page SimpleDialogs
+    if _M.has_active_webauthn_modal() and dtype ~= "pin" and dtype ~= "picker" then
+        return false
+    end
     _M.current = {
         id = id,
-        type = dtype or "alert",
+        type = dtype,
         message = tostring(message or ""),
         default = tostring(default_val or ""),
-        input = tostring(default_val or ""),
+        input = (dtype == "pin") and "" or tostring(default_val or ""),
+        mask = "",
         choices = choices or {},
         selected_index = 1,
     }
@@ -30,12 +41,22 @@ function _M.show(w, id, dtype, message, default_val, choices)
     end
 end
 
+--- Update the bullet mask length for an active PIN dialog (plaintext PIN stays in Rust)
+function _M.set_pin_mask(w, id, len)
+    if _M.current and _M.current.type == "pin" and (not id or _M.current.id == id) then
+        local n = math.max(0, math.floor(tonumber(len) or 0))
+        _M.current.mask = string.rep("●", n)
+        _M.current.input = ""
+    end
+end
+
 --- Dismiss a dialog request if matching
 function _M.dismiss(w, id)
     w = w or _G.w
     if _M.current and (not id or _M.current.id == id) then
         local old_id = _M.current.id
         _M.current.input = ""
+        _M.current.mask = ""
         _M.current = nil
         local modes = package.loaded["modes"] or require("modes")
         if modes and modes.get_mode and modes.get_mode() == "dialog" then
@@ -56,12 +77,13 @@ function _M.confirm(w)
 
     local cur = _M.current
     local val = nil
-    if cur.type == "prompt" or cur.type == "pin" then
+    if cur.type == "prompt" then
         val = cur.input
     elseif cur.type == "picker" then
         val = tostring(cur.selected_index or 1)
     end
     cur.input = ""
+    cur.mask = ""
 
     if w and w.confirm_dialog then
         w:confirm_dialog(cur.id, val)
@@ -99,6 +121,7 @@ function _M.cancel(w)
 
     local cur = _M.current
     cur.input = ""
+    cur.mask = ""
     if w and w.cancel_dialog then
         w:cancel_dialog(cur.id)
     elseif w and w.respond_dialog then

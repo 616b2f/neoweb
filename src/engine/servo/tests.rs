@@ -2275,8 +2275,10 @@ mod webauthn_behavioral_tests {
                 retries_left: Some(8),
             },
         );
-        assert!(lua_rt.handle_key("4"));
-        assert!(lua_rt.handle_key("2"));
+        // Lua must NOT capture plaintext PIN characters; Rust updates only the bullet mask length.
+        assert!(!lua_rt.handle_key("4"));
+        assert!(!lua_rt.handle_key("2"));
+        lua_rt.set_dialog_pin_mask(999, 2);
         let view = lua_rt.get_dialog_view().expect("PIN dialog view");
         let rendered_json = format!("{view:?}");
         assert!(rendered_json.contains("●●"), "PIN must be masked with bullets: {rendered_json}");
@@ -2351,7 +2353,7 @@ mod webauthn_behavioral_tests {
     #[test]
     fn test_webauthn_portal_success_and_service_unknown_fallback() {
         use crate::engine::servo::webauthn_drivers::{
-            InMemorySecretStore, PortalError, WebAuthnRouterBackend,
+            InMemorySecretStore, PortalError, SecretStore, WebAuthnRouterBackend,
         };
 
         // 1. Portal available & succeeds
@@ -2400,7 +2402,7 @@ mod webauthn_behavioral_tests {
         assert_eq!(res["status"], "resolved");
         assert_eq!(res["credential"]["id"], URL_SAFE_NO_PAD.encode(b"portal-cred-1"));
 
-        // 2. Portal returns ServiceUnknown -> automatic fallback to Software Passkey
+        // 2. Portal returns ServiceUnknown -> fail closed without silent cross-driver fallback
         let portal_err = Arc::new(MockPortalTransport {
             available: true,
             fail_with: Some(PortalError::Unavailable("ServiceUnknown".to_string())),
@@ -2433,8 +2435,9 @@ mod webauthn_behavioral_tests {
         let (dlg_id2, _) = drain_until_picker(&coord_fb, "tab-p2");
         assert!(coord_fb.submit_picker_choice(dlg_id2, 1));
         let res2 = poll_until_done(&coord_fb, "tab-p2", "https://portal.example.com", &tok2, &cid2);
-        assert_eq!(res2["status"], "resolved");
-        assert_ne!(res2["credential"]["id"], URL_SAFE_NO_PAD.encode(b"portal-cred-1"));
+        assert_eq!(res2["status"], "rejected");
+        assert_eq!(res2["error"], "NotSupportedError");
+        assert!(store.list_passkeys("portal.example.com").unwrap().is_empty());
     }
 
     #[test]
@@ -2789,7 +2792,11 @@ mod webauthn_behavioral_tests {
         assert!(lua_rt.get_formfill_view().is_none());
         let mut got_profile_sel = false;
         while let Ok(msg) = rx.try_recv() {
-            if let crate::lua::LuaToRustMsg::FormFillSelectProfile { ref name } = msg
+            if let crate::lua::LuaToRustMsg::FormFillSelectProfile {
+                ref origin,
+                ref name,
+            } = msg
+                && origin == "https://example.com"
                 && name == "personal"
             {
                 got_profile_sel = true;
@@ -2811,6 +2818,173 @@ mod webauthn_behavioral_tests {
             }
         }
         assert!(got_cred_sel, "Expected FormFillSelectCredential for 'cred-42'");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_first_tab_active_focus_and_reload_webauthn_reinject() {
+        use crate::engine::WebEngine;
+        use crate::engine::servo::ServoEngine;
+
+        let mgr = crate::tabs::TabManager::new("about:neoweb");
+        assert_eq!(mgr.len(), 1);
+        // First tab is active immediately on startup
+        let mut engine = ServoEngine::new("about:neoweb");
+        engine.activate();
+        assert!(engine.is_active);
+        engine.is_about_page = false;
+        engine.uri = "https://example.com/login".to_string();
+        engine.webauthn_injected_uri = Some("https://example.com/login".to_string());
+
+        // Simulate reload where LoadStatus::Started is overwritten by LoadStatus::Complete
+        // before poll_events() runs: needs_webauthn_reinject ensures webauthn_injected_uri resets.
+        {
+            let mut st = engine.tab_state.lock().unwrap();
+            st.needs_webauthn_reinject = true;
+            st.pending_status = Some(servo::LoadStatus::Complete);
+        }
+        let _ = engine.poll_events();
+        assert!(
+            engine.webauthn_injected_uri.is_none(),
+            "Same-URL reload must clear webauthn_injected_uri even when pending_status was overwritten"
+        );
+    }
+
+    #[test]
+    fn test_rust_owned_pin_buffer_and_trusted_modal_isolation() {
+        let temp_dir = std::env::temp_dir().join("neoweb_pin_isolation_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let (mut app, _) = crate::app::NeowebApp::with_config_dir(Some(temp_dir.clone()));
+
+        // 1. Open a trusted WebAuthn PIN modal
+        app.active_pin_modal = Some(crate::app::ActivePinModal {
+            dialog_id: 901,
+            buffer: zeroize::Zeroizing::new(String::new()),
+        });
+        app.lua_runtime.show_dialog(
+            901,
+            &crate::engine::DialogKind::Pin {
+                message: "Enter PIN".to_string(),
+                rp_id: "example.com".to_string(),
+                origin: "https://example.com".to_string(),
+                retries_left: Some(3),
+            },
+        );
+        assert!(app.lua_runtime.has_active_webauthn_modal());
+
+        // 2. Type PIN characters ('1', '2', '3', '4', '<BS>', '5') via Rust handle_pin_modal_key
+        for k in ["1", "2", "3", "4", "<BS>", "5"] {
+            assert!(app.handle_pin_modal_key(k));
+        }
+        assert_eq!(
+            app.active_pin_modal.as_ref().unwrap().buffer.as_str(),
+            "1235"
+        );
+
+        // Verify Lua NEVER received plaintext PIN characters
+        let lua_state = app.lua_runtime.eval_string_for_test(
+            r#"
+                local d = package.loaded["dialog"]
+                return (d.current and d.current.input or "") .. "|" .. (d.current and d.current.mask or "") .. "|" .. (d.current and d.current.type or "")
+            "#,
+        );
+        assert_eq!(lua_state, "|●●●●|pin");
+
+        // 3. Untrusted page window.prompt() cannot clobber active trusted WebAuthn modal
+        app.lua_runtime.show_dialog(
+            999,
+            &crate::engine::DialogKind::Prompt {
+                message: "Fake PIN prompt".to_string(),
+                default_value: String::new(),
+            },
+        );
+        let modal_type = app
+            .lua_runtime
+            .eval_string_for_test(r#"return package.loaded["dialog"].current.type"#);
+        assert_eq!(modal_type, "pin");
+
+        // 4. <CR> clears Rust PIN buffer and dismisses Lua dialog
+        assert!(app.handle_pin_modal_key("<CR>"));
+        assert!(app.active_pin_modal.is_none());
+        assert!(app.lua_runtime.get_dialog_view().is_none());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_mode_aware_escape_webauthn_cancellation() {
+        let temp_dir = std::env::temp_dir().join("neoweb_mode_esc_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let (mut app, _) = crate::app::NeowebApp::with_config_dir(Some(temp_dir.clone()));
+
+        // Enter insert mode and verify <Esc> does NOT cancel WebAuthn when no WebAuthn modal is active
+        app.lua_runtime.set_mode("insert");
+        assert_eq!(app.lua_runtime.get_mode(), "insert");
+        let _ = app.handle_key_event(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            iced::keyboard::Modifiers::empty(),
+            None,
+        );
+        assert_eq!(app.lua_runtime.get_mode(), "normal");
+
+        // Now open a Picker WebAuthn modal: <Esc> must cancel it
+        app.lua_runtime.show_dialog(
+            808,
+            &crate::engine::DialogKind::Picker {
+                message: "Choose key".to_string(),
+                rp_id: "example.com".to_string(),
+                origin: "https://example.com".to_string(),
+                choices: vec!["1: Key".to_string()],
+            },
+        );
+        assert!(app.lua_runtime.has_active_webauthn_modal());
+        let _ = app.handle_key_event(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            iced::keyboard::Modifiers::empty(),
+            None,
+        );
+        assert!(!app.lua_runtime.has_active_webauthn_modal());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_formfiller_overlay_dismissal_on_navigation_and_tab_switch() {
+        let temp_dir = std::env::temp_dir().join("neoweb_ff_dismiss_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let (mut app, _) = crate::app::NeowebApp::with_config_dir(Some(temp_dir.clone()));
+        let candidates = vec![crate::engine::servo::formfiller::FormFillCandidate {
+            id: "work".to_string(),
+            kind: "profile".to_string(),
+            title: "work".to_string(),
+            description: "alice@corp.example".to_string(),
+            badge: "PROFILE".to_string(),
+        }];
+
+        // 1. Show formfill overlay, then dismiss on navigation (UriChanged)
+        app.lua_runtime
+            .show_formfill("https://example.com", &candidates);
+        assert_eq!(app.lua_runtime.get_mode(), "formfill");
+        assert!(app.lua_runtime.get_formfill_view().is_some());
+
+        app.lua_runtime.dismiss_formfill();
+        assert_eq!(app.lua_runtime.get_mode(), "normal");
+        assert!(app.lua_runtime.get_formfill_view().is_none());
+
+        // 2. Show formfill overlay again, then switch tabs -> overlay dismissed
+        app.lua_runtime
+            .show_formfill("https://example.com", &candidates);
+        assert!(app.lua_runtime.get_formfill_view().is_some());
+        let _ = app.handle_lua_msg(crate::lua::LuaToRustMsg::NextTab);
+        assert_eq!(app.lua_runtime.get_mode(), "normal");
+        assert!(app.lua_runtime.get_formfill_view().is_none());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

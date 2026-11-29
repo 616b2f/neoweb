@@ -99,13 +99,14 @@ pub struct ServoEngine {
     active_dialog: Option<(u64, EmbedderControlId, SimpleDialog, DialogRequest)>,
     current_page: Option<ServoWebPage>,
     pending_page: Arc<Mutex<Option<ServoWebPage>>>,
-    is_about_page: bool,
+    pub(crate) is_about_page: bool,
     pub(crate) webview: Option<WebView>,
     pub(crate) user_content_manager: Option<Rc<UserContentManager>>,
     needs_paint: Arc<AtomicBool>,
     pub(crate) tab_state: Arc<Mutex<ServoTabState>>,
     pub(crate) webauthn: Arc<crate::engine::servo::webauthn::WebAuthnCoordinator>,
-    webauthn_injected_uri: Option<String>,
+    pub(crate) webauthn_injected_uri: Option<String>,
+    pub(crate) is_active: bool,
 }
 
 impl ServoEngine {
@@ -146,6 +147,7 @@ impl ServoEngine {
             tab_state: Arc::new(Mutex::new(ServoTabState::default())),
             webauthn: crate::engine::servo::webauthn::WebAuthnCoordinator::global(),
             webauthn_injected_uri: None,
+            is_active: false,
         };
 
         engine.load_url(initial_uri);
@@ -1247,8 +1249,11 @@ impl WebEngine for ServoEngine {
             if self.ensure_webview(Some(parsed_url.clone())).is_ok()
                 && let Some(wv) = &self.webview
             {
-                wv.show();
-                wv.set_focused(true);
+                if self.is_active {
+                    wv.show();
+                    wv.set_focused(true);
+                    self.webauthn.set_active_tab(Some(&wv.id().to_string()));
+                }
                 if !is_new {
                     wv.load(parsed_url);
                 }
@@ -1757,15 +1762,13 @@ impl WebEngine for ServoEngine {
         self.active_dialog.as_ref().map(|(_, _, _, req)| req)
     }
 
+    fn submit_webauthn_pin(&mut self, id: u64, pin: zeroize::Zeroizing<String>) -> bool {
+        self.webauthn.submit_pin(id, pin)
+    }
+
     fn handle_dialog_response(&mut self, id: u64, response: DialogResponse) {
         match &response {
             DialogResponse::Ok(Some(val)) => {
-                if self
-                    .webauthn
-                    .submit_pin(id, zeroize::Zeroizing::new(val.clone()))
-                {
-                    return;
-                }
                 if let Ok(choice_idx) = val.trim().parse::<usize>()
                     && self.webauthn.submit_picker_choice(id, choice_idx)
                 {
@@ -1860,6 +1863,7 @@ impl WebEngine for ServoEngine {
     }
 
     fn activate(&mut self) {
+        self.is_active = true;
         if let Some(wv) = &self.webview {
             let (phys_w, phys_h) = self.physical_size();
             let scale_changed =
@@ -1887,6 +1891,7 @@ impl WebEngine for ServoEngine {
     }
 
     fn deactivate(&mut self) {
+        self.is_active = false;
         if let Some(wv) = &self.webview {
             self.webauthn.deactivate_tab(&wv.id().to_string());
             wv.hide();
@@ -2142,7 +2147,9 @@ impl WebEngine for ServoEngine {
                 });
             }
 
-            if let Some((id, control_id, dialog)) = state.pending_dialog.take() {
+            if !self.webauthn.has_active_modal()
+                && let Some((id, control_id, dialog)) = state.pending_dialog.take()
+            {
                 let kind = match &dialog {
                     SimpleDialog::Alert(a) => DialogKind::Alert {
                         message: a.message().to_string(),
@@ -2264,6 +2271,11 @@ impl WebEngine for ServoEngine {
                     }
                     self.events.push(EngineEvent::TitleChanged(title));
                 }
+            }
+
+            if state.needs_webauthn_reinject {
+                state.needs_webauthn_reinject = false;
+                self.webauthn_injected_uri = None;
             }
 
             if let Some(status) = state.pending_status.take() {

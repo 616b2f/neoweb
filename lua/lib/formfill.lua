@@ -92,7 +92,7 @@ function _M.confirm(w)
     if item.kind == "credential" and w.formfill_select_credential then
         w:formfill_select_credential(origin, item.id)
     elseif item.kind == "profile" and w.formfill_select_profile then
-        w:formfill_select_profile(item.id)
+        w:formfill_select_profile(origin, item.id)
     end
 end
 
@@ -123,6 +123,11 @@ function _M.cancel(w)
     if modes and modes.get_mode and modes.get_mode() == "formfill" then
         modes.set_mode(w, return_mode)
     end
+end
+
+--- Dismiss any active formfill overlay (used on navigation or tab switch)
+function _M.dismiss(w)
+    _M.cancel(w)
 end
 
 --- Get declarative UI node for the active formfill overlay

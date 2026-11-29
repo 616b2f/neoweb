@@ -38,7 +38,8 @@ pub struct TabManager {
 
 impl TabManager {
     pub fn new(initial_url: &str) -> Self {
-        let first_tab = Tab::new(1, initial_url);
+        let mut first_tab = Tab::new(1, initial_url);
+        first_tab.engine.activate();
         Self {
             tabs: vec![first_tab],
             active_index: 0,

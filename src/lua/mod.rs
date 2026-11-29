@@ -311,10 +311,14 @@ impl UserData for LuaWindow {
             },
         );
 
-        methods.add_method("formfill_select_profile", |_, this, name: String| {
-            this.sender.send(LuaToRustMsg::FormFillSelectProfile { name });
-            Ok(())
-        });
+        methods.add_method(
+            "formfill_select_profile",
+            |_, this, (origin, name): (String, String)| {
+                this.sender
+                    .send(LuaToRustMsg::FormFillSelectProfile { origin, name });
+                Ok(())
+            },
+        );
 
         methods.add_method("formfill_save", |_, this, ()| {
             this.sender.send(LuaToRustMsg::FormFillSave);
@@ -1201,6 +1205,11 @@ impl LuaRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn eval_string_for_test(&self, code: &str) -> String {
+        self.lua.load(code).eval::<String>().unwrap_or_default()
+    }
+
     pub fn dismiss_dialog(&self, id: u64) {
         let code = r#"
             local id = ...
@@ -1212,6 +1221,50 @@ impl LuaRuntime {
         if let Ok(func) = self.lua.load(code).into_function() {
             let _ = func.call::<()>(id);
         }
+    }
+
+    pub fn dismiss_active_dialog(&self) {
+        let code = r#"
+            local dialog = package.loaded["dialog"] or require("dialog")
+            if dialog and dialog.dismiss then
+                dialog.dismiss(w, nil)
+            end
+        "#;
+        let _ = self.lua.load(code).exec();
+    }
+
+    pub fn set_dialog_pin_mask(&self, id: u64, len: usize) {
+        let code = r#"
+            local id, len = ...
+            local dialog = package.loaded["dialog"] or require("dialog")
+            if dialog and dialog.set_pin_mask then
+                dialog.set_pin_mask(w, id, len)
+            end
+        "#;
+        if let Ok(func) = self.lua.load(code).into_function() {
+            let _ = func.call::<()>((id, len));
+        }
+    }
+
+    pub fn has_active_webauthn_modal(&self) -> bool {
+        let code = r#"
+            local dialog = package.loaded["dialog"]
+            if dialog and dialog.has_active_webauthn_modal then
+                return dialog.has_active_webauthn_modal()
+            end
+            return false
+        "#;
+        self.lua.load(code).eval::<bool>().unwrap_or(false)
+    }
+
+    pub fn dismiss_formfill(&self) {
+        let code = r#"
+            local ff = package.loaded["formfill"]
+            if ff and ff.dismiss then
+                ff.dismiss(w)
+            end
+        "#;
+        let _ = self.lua.load(code).exec();
     }
 
     pub fn get_dialog_view(&self) -> Option<crate::ui::lua_view::LuaUiNode> {

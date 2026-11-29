@@ -43,6 +43,12 @@ pub struct NeowebApp {
     pub viewport_bounds: iced::Rectangle,
     pub cookies: Vec<crate::engine::servo::WebDriverCookie>,
     pub formfiller: crate::engine::servo::formfiller::FormFillerService,
+    pub active_pin_modal: Option<ActivePinModal>,
+}
+
+pub struct ActivePinModal {
+    pub dialog_id: u64,
+    pub buffer: zeroize::Zeroizing<String>,
 }
 
 impl NeowebApp {
@@ -112,6 +118,7 @@ impl NeowebApp {
             viewport_bounds,
             cookies: Vec::new(),
             formfiller: crate::engine::servo::formfiller::FormFillerService::default(),
+            active_pin_modal: None,
         };
 
         let init_task = app.drain_lua_messages();
@@ -326,6 +333,12 @@ impl NeowebApp {
                     self.lua_runtime.emit_signal("property::title", &t);
                 }
                 crate::engine::EngineEvent::UriChanged(u) => {
+                    self.lua_runtime.dismiss_formfill();
+                    if self.active_pin_modal.is_none()
+                        && !self.lua_runtime.has_active_webauthn_modal()
+                    {
+                        self.lua_runtime.dismiss_active_dialog();
+                    }
                     self.lua_runtime.emit_signal("property::uri", &u);
                 }
                 crate::engine::EngineEvent::HoverUri(h) => {
@@ -353,9 +366,35 @@ impl NeowebApp {
                     crate::download::start_download(url, suggested_filename.map(Into::into));
                 }
                 crate::engine::EngineEvent::Dialog(req) => {
-                    self.lua_runtime.show_dialog(req.id, &req.kind);
+                    match &req.kind {
+                        crate::engine::DialogKind::Pin { .. } => {
+                            self.active_pin_modal = Some(ActivePinModal {
+                                dialog_id: req.id,
+                                buffer: zeroize::Zeroizing::new(String::new()),
+                            });
+                            self.lua_runtime.show_dialog(req.id, &req.kind);
+                        }
+                        crate::engine::DialogKind::Picker { .. } => {
+                            self.active_pin_modal = None;
+                            self.lua_runtime.show_dialog(req.id, &req.kind);
+                        }
+                        _ => {
+                            if self.active_pin_modal.is_none()
+                                && !self.lua_runtime.has_active_webauthn_modal()
+                            {
+                                self.lua_runtime.show_dialog(req.id, &req.kind);
+                            }
+                        }
+                    }
                 }
                 crate::engine::EngineEvent::DialogDismissed(id) => {
+                    if self
+                        .active_pin_modal
+                        .as_ref()
+                        .is_some_and(|m| m.dialog_id == id)
+                    {
+                        self.active_pin_modal = None;
+                    }
                     self.lua_runtime.dismiss_dialog(id);
                 }
                 crate::engine::EngineEvent::WebAuthnTouchRequired { rp_id, origin } => {
@@ -374,15 +413,96 @@ impl NeowebApp {
         lua_task
     }
 
-    fn handle_key_event(
+    fn clear_active_pin_modal(&mut self) {
+        if let Some(pin_modal) = self.active_pin_modal.take() {
+            self.lua_runtime.dismiss_dialog(pin_modal.dialog_id);
+        }
+    }
+
+    fn on_tab_switched(&mut self) {
+        self.clear_active_pin_modal();
+        self.lua_runtime.dismiss_formfill();
+        self.lua_runtime.dismiss_active_dialog();
+    }
+
+    pub(crate) fn handle_pin_modal_key(&mut self, key_str: &str) -> bool {
+        let Some(pin_modal) = self.active_pin_modal.as_mut() else {
+            return false;
+        };
+        let dialog_id = pin_modal.dialog_id;
+        match key_str {
+            "<Esc>" | "<Escape>" => {
+                self.active_pin_modal = None;
+                self.lua_runtime.dismiss_dialog(dialog_id);
+                if !self.tabs.is_empty() {
+                    self.tabs
+                        .active_engine_mut()
+                        .handle_dialog_response(dialog_id, crate::engine::DialogResponse::Cancel);
+                }
+            }
+            "<CR>" | "<Return>" => {
+                let pin_modal = self.active_pin_modal.take().unwrap();
+                self.lua_runtime.dismiss_dialog(dialog_id);
+                if !self.tabs.is_empty() {
+                    self.tabs
+                        .active_engine_mut()
+                        .submit_webauthn_pin(dialog_id, pin_modal.buffer);
+                }
+            }
+            "<BS>" | "<C-h>" => {
+                pin_modal.buffer.pop();
+                let len = pin_modal.buffer.chars().count();
+                self.lua_runtime.set_dialog_pin_mask(dialog_id, len);
+            }
+            "<C-u>" => {
+                zeroize::Zeroize::zeroize(&mut *pin_modal.buffer);
+                self.lua_runtime.set_dialog_pin_mask(dialog_id, 0);
+            }
+            "<C-w>" => {
+                let trimmed_len = pin_modal.buffer.trim_end().len();
+                pin_modal.buffer.truncate(trimmed_len);
+                if let Some(pos) = pin_modal.buffer.rfind(char::is_whitespace) {
+                    pin_modal.buffer.truncate(pos + 1);
+                } else {
+                    zeroize::Zeroize::zeroize(&mut *pin_modal.buffer);
+                }
+                let len = pin_modal.buffer.chars().count();
+                self.lua_runtime.set_dialog_pin_mask(dialog_id, len);
+            }
+            "<Space>" => {
+                pin_modal.buffer.push(' ');
+                let len = pin_modal.buffer.chars().count();
+                self.lua_runtime.set_dialog_pin_mask(dialog_id, len);
+            }
+            _ => {
+                let is_special =
+                    key_str.len() > 1 && key_str.starts_with('<') && key_str.ends_with('>');
+                if !is_special && !key_str.chars().any(|c| c.is_control()) {
+                    pin_modal.buffer.push_str(key_str);
+                    let len = pin_modal.buffer.chars().count();
+                    self.lua_runtime.set_dialog_pin_mask(dialog_id, len);
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn handle_key_event(
         &mut self,
         key: Key,
         modifiers: iced::keyboard::Modifiers,
         text: Option<&str>,
     ) -> Task<Message> {
         if let Some(key_str) = format_iced_key(&key, &modifiers, text) {
+            if self.handle_pin_modal_key(&key_str) {
+                return Task::none();
+            }
             if key_str == "<Esc>" && !self.tabs.is_empty() {
-                self.tabs.active_engine_mut().cancel_webauthn();
+                let mode = self.lua_runtime.get_mode();
+                let is_webauthn_modal = self.lua_runtime.has_active_webauthn_modal();
+                if is_webauthn_modal || mode == "normal" {
+                    self.tabs.active_engine_mut().cancel_webauthn();
+                }
             }
             let _handled = self.lua_runtime.handle_key(&key_str);
             return self.drain_lua_messages();
@@ -390,17 +510,19 @@ impl NeowebApp {
         Task::none()
     }
 
-    fn handle_lua_msg(&mut self, msg: LuaToRustMsg) -> Task<Message> {
+    pub(crate) fn handle_lua_msg(&mut self, msg: LuaToRustMsg) -> Task<Message> {
         match msg {
             LuaToRustMsg::Navigate(url) => {
                 self.tabs.active_engine_mut().load_url(&url);
                 Task::none()
             }
             LuaToRustMsg::NewTab(url) => {
+                self.on_tab_switched();
                 self.tabs.new_tab(&url);
                 Task::none()
             }
             LuaToRustMsg::CloseTab(idx) => {
+                self.on_tab_switched();
                 if let Some(i) = idx {
                     self.tabs.close_tab(i);
                 } else {
@@ -409,14 +531,17 @@ impl NeowebApp {
                 Task::none()
             }
             LuaToRustMsg::NextTab => {
+                self.on_tab_switched();
                 self.tabs.next_tab();
                 Task::none()
             }
             LuaToRustMsg::PrevTab => {
+                self.on_tab_switched();
                 self.tabs.prev_tab();
                 Task::none()
             }
             LuaToRustMsg::GotoTab(idx) => {
+                self.on_tab_switched();
                 self.tabs.goto_tab(idx);
                 Task::none()
             }
@@ -557,6 +682,27 @@ impl NeowebApp {
                 Task::none()
             }
             LuaToRustMsg::DialogResponse { id, response } => {
+                if self
+                    .active_pin_modal
+                    .as_ref()
+                    .is_some_and(|m| m.dialog_id == id)
+                {
+                    let pin_modal = self.active_pin_modal.take().unwrap();
+                    match response {
+                        crate::engine::DialogResponse::Ok(_) => {
+                            self.tabs
+                                .active_engine_mut()
+                                .submit_webauthn_pin(id, pin_modal.buffer);
+                        }
+                        crate::engine::DialogResponse::Cancel => {
+                            self.tabs.active_engine_mut().handle_dialog_response(
+                                id,
+                                crate::engine::DialogResponse::Cancel,
+                            );
+                        }
+                    }
+                    return Task::none();
+                }
                 self.tabs
                     .active_engine_mut()
                     .handle_dialog_response(id, response);
@@ -576,11 +722,14 @@ impl NeowebApp {
                 }
                 Task::none()
             }
-            LuaToRustMsg::FormFillSelectProfile { name } => {
+            LuaToRustMsg::FormFillSelectProfile { origin, name } => {
                 let profiles = self.all_formfill_profiles();
                 if let Some(profile) = profiles.into_iter().find(|p| p.name == name) {
                     let engine = self.tabs.active_engine_mut();
-                    match self.formfiller.fill_profile(engine, &profile) {
+                    match self
+                        .formfiller
+                        .fill_profile(engine, &profile, Some(&origin))
+                    {
                         Ok(count) => self.lua_runtime.notify(
                             "info",
                             &format!("Filled {count} field(s) from profile '{name}'"),
@@ -622,7 +771,7 @@ impl NeowebApp {
         if let Some(name) = profile_arg.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(profile) = profiles.into_iter().find(|p| p.name == name) {
                 let engine = self.tabs.active_engine_mut();
-                match self.formfiller.fill_profile(engine, &profile) {
+                match self.formfiller.fill_profile(engine, &profile, None) {
                     Ok(count) => self.lua_runtime.notify(
                         "info",
                         &format!("Filled {count} field(s) from profile '{name}'"),
@@ -875,6 +1024,7 @@ impl NeowebApp {
                 Ok(json!(handles))
             }
             WebDriverAppRequest::NewWindow { window_type } => {
+                self.on_tab_switched();
                 self.tabs.new_tab("about:blank");
                 let _ = self.poll_active_engine();
                 let handle = format!("tab-{}", self.tabs.active_index());
@@ -884,6 +1034,7 @@ impl NeowebApp {
                 }))
             }
             WebDriverAppRequest::CloseWindow => {
+                self.on_tab_switched();
                 self.tabs.close_active_tab();
                 let _ = self.poll_active_engine();
                 let handles: Vec<String> =
@@ -904,6 +1055,7 @@ impl NeowebApp {
                         handle
                     )));
                 }
+                self.on_tab_switched();
                 self.tabs.goto_tab(idx);
                 let _ = self.poll_active_engine();
                 Ok(Value::Null)

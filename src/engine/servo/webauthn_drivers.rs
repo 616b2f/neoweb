@@ -37,10 +37,6 @@ pub enum PortalError {
 }
 
 impl PortalError {
-    fn is_fallback_eligible(&self) -> bool {
-        matches!(self, Self::Unavailable(_) | Self::NotSupported(_))
-    }
-
     fn into_webauthn_error(self) -> WebAuthnError {
         match self {
             Self::Unavailable(m) | Self::NotSupported(m) => WebAuthnError::not_supported(m),
@@ -88,6 +84,79 @@ impl DbusPortalTransport {
             PortalError::Failed(format!("XDG Desktop Portal D-Bus error: {msg}"))
         }
     }
+
+    fn build_make_credential_options<'a>(
+        timeout_ms: u64,
+        req: &'a WebAuthnRegisterRequest,
+    ) -> HashMap<&'a str, zbus::zvariant::Value<'a>> {
+        let mut options: HashMap<&'a str, zbus::zvariant::Value<'a>> = HashMap::new();
+        options.insert("rpId", zbus::zvariant::Value::from(req.rp_id.as_str()));
+        if let Some(name) = &req.rp_name {
+            options.insert("rpName", zbus::zvariant::Value::from(name.as_str()));
+        }
+        options.insert("origin", zbus::zvariant::Value::from(req.origin.as_str()));
+        options.insert(
+            "clientDataHash",
+            zbus::zvariant::Value::from(req.client_data_hash.to_vec()),
+        );
+        options.insert("userId", zbus::zvariant::Value::from(req.user_id.clone()));
+        if let Some(uname) = &req.user_name {
+            options.insert("userName", zbus::zvariant::Value::from(uname.as_str()));
+        }
+        let exclude_ids: Vec<Vec<u8>> = req
+            .exclude_credentials
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        options.insert("excludeCredentials", zbus::zvariant::Value::from(exclude_ids));
+        options.insert(
+            "pubKeyCredParams",
+            zbus::zvariant::Value::from(req.pub_cred_params.clone()),
+        );
+
+        let mut auth_sel: HashMap<&'a str, zbus::zvariant::Value<'a>> = HashMap::new();
+        auth_sel.insert(
+            "requireResidentKey",
+            zbus::zvariant::Value::from(req.require_resident_key),
+        );
+        if let Some(rk) = &req.resident_key {
+            auth_sel.insert("residentKey", zbus::zvariant::Value::from(rk.as_str()));
+        }
+        if let Some(uv) = &req.user_verification {
+            auth_sel.insert("userVerification", zbus::zvariant::Value::from(uv.as_str()));
+            options.insert("userVerification", zbus::zvariant::Value::from(uv.as_str()));
+        }
+        options.insert(
+            "authenticatorSelection",
+            zbus::zvariant::Value::from(auth_sel),
+        );
+        options.insert("timeout", zbus::zvariant::Value::from(timeout_ms));
+        options
+    }
+
+    fn build_get_assertion_options<'a>(
+        timeout_ms: u64,
+        req: &'a WebAuthnSignRequest,
+    ) -> HashMap<&'a str, zbus::zvariant::Value<'a>> {
+        let mut options: HashMap<&'a str, zbus::zvariant::Value<'a>> = HashMap::new();
+        options.insert("rpId", zbus::zvariant::Value::from(req.rp_id.as_str()));
+        options.insert("origin", zbus::zvariant::Value::from(req.origin.as_str()));
+        options.insert(
+            "clientDataHash",
+            zbus::zvariant::Value::from(req.client_data_hash.to_vec()),
+        );
+        let allow_ids: Vec<Vec<u8>> = req
+            .allow_credentials
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        options.insert("allowCredentials", zbus::zvariant::Value::from(allow_ids));
+        if let Some(uv) = &req.user_verification {
+            options.insert("userVerification", zbus::zvariant::Value::from(uv.as_str()));
+        }
+        options.insert("timeout", zbus::zvariant::Value::from(timeout_ms));
+        options
+    }
 }
 
 impl PortalTransport for DbusPortalTransport {
@@ -125,21 +194,7 @@ impl PortalTransport for DbusPortalTransport {
         let proxy = zbus::blocking::Proxy::new(&conn, Self::DEST, Self::PATH, Self::IFACE)
             .map_err(Self::map_zbus_err)?;
 
-        let mut options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-        options.insert("rpId", zbus::zvariant::Value::from(req.rp_id.as_str()));
-        if let Some(name) = &req.rp_name {
-            options.insert("rpName", zbus::zvariant::Value::from(name.as_str()));
-        }
-        options.insert("origin", zbus::zvariant::Value::from(req.origin.as_str()));
-        options.insert(
-            "clientDataHash",
-            zbus::zvariant::Value::from(req.client_data_hash.to_vec()),
-        );
-        options.insert("userId", zbus::zvariant::Value::from(req.user_id.clone()));
-        if let Some(uname) = &req.user_name {
-            options.insert("userName", zbus::zvariant::Value::from(uname.as_str()));
-        }
-        options.insert("timeout", zbus::zvariant::Value::from(timeout_ms));
+        let options = Self::build_make_credential_options(timeout_ms, req);
 
         let (credential_id, attestation_object): (Vec<u8>, Vec<u8>) = proxy
             .call("MakeCredential", &("", options))
@@ -160,20 +215,7 @@ impl PortalTransport for DbusPortalTransport {
         let proxy = zbus::blocking::Proxy::new(&conn, Self::DEST, Self::PATH, Self::IFACE)
             .map_err(Self::map_zbus_err)?;
 
-        let mut options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-        options.insert("rpId", zbus::zvariant::Value::from(req.rp_id.as_str()));
-        options.insert("origin", zbus::zvariant::Value::from(req.origin.as_str()));
-        options.insert(
-            "clientDataHash",
-            zbus::zvariant::Value::from(req.client_data_hash.to_vec()),
-        );
-        let allow_ids: Vec<Vec<u8>> = req
-            .allow_credentials
-            .iter()
-            .map(|(id, _)| id.clone())
-            .collect();
-        options.insert("allowCredentials", zbus::zvariant::Value::from(allow_ids));
-        options.insert("timeout", zbus::zvariant::Value::from(timeout_ms));
+        let options = Self::build_get_assertion_options(timeout_ms, req);
 
         let (credential_id, authenticator_data, signature, user_handle): (
             Vec<u8>,
@@ -449,10 +491,20 @@ impl SoftwarePasskeyDriver {
             .map_err(|e| WebAuthnError::unknown(format!("COSE public key CBOR error: {e}")))
     }
 
+    fn ensure_uv_supported(user_verification: Option<&str>) -> Result<(), WebAuthnError> {
+        if user_verification == Some("required") {
+            return Err(WebAuthnError::not_allowed(
+                "Software passkey cannot satisfy required user verification",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn create_passkey(
         &self,
         req: &WebAuthnRegisterRequest,
     ) -> Result<WebAuthnAttestationResult, WebAuthnError> {
+        Self::ensure_uv_supported(req.user_verification.as_deref())?;
         if !req.pub_cred_params.is_empty() && !req.pub_cred_params.contains(&-7) {
             return Err(WebAuthnError::not_supported(
                 "Software passkey only supports ES256 (-7)",
@@ -478,8 +530,8 @@ impl SoftwarePasskeyDriver {
         let cose_pub = Self::encode_cose_ec2_public_key(&signing_key)?;
 
         let rp_id_hash: [u8; 32] = Sha256::digest(req.rp_id.as_bytes()).into();
-        // Flags: UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) | AT (0x40) = 0x5D
-        let flags: u8 = 0x01 | 0x04 | 0x08 | 0x10 | 0x40;
+        // Flags: UP (0x01) | BE (0x08) | BS (0x10) | AT (0x40) = 0x59 (UV=0, no local biometric/PIN verification)
+        let flags: u8 = 0x01 | 0x08 | 0x10 | 0x40;
         let sign_count: u32 = 0;
 
         let mut auth_data = Vec::with_capacity(37 + 18 + credential_id.len() + cose_pub.len());
@@ -537,6 +589,18 @@ impl SoftwarePasskeyDriver {
         req: &WebAuthnSignRequest,
         credential_id: &[u8],
     ) -> Result<WebAuthnAssertionResult, WebAuthnError> {
+        Self::ensure_uv_supported(req.user_verification.as_deref())?;
+        if !req.allow_credentials.is_empty()
+            && !req
+                .allow_credentials
+                .iter()
+                .any(|(id, _)| id.as_slice() == credential_id)
+        {
+            return Err(WebAuthnError::not_allowed(
+                "Credential not permitted by allowCredentials",
+            ));
+        }
+
         let records = self.store.list_passkeys(&req.rp_id).map_err(|e| {
             WebAuthnError::not_allowed(format!("Secret Service unavailable: {e:?}"))
         })?;
@@ -566,8 +630,8 @@ impl SoftwarePasskeyDriver {
             .map_err(|_| WebAuthnError::unknown("Invalid P-256 private scalar"))?;
 
         let rp_id_hash: [u8; 32] = Sha256::digest(req.rp_id.as_bytes()).into();
-        // Flags: UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) = 0x1D
-        let flags: u8 = 0x01 | 0x04 | 0x08 | 0x10;
+        // Flags: UP (0x01) | BE (0x08) | BS (0x10) = 0x19 (UV=0, no local biometric/PIN verification)
+        let flags: u8 = 0x01 | 0x08 | 0x10;
         let mut auth_data = Vec::with_capacity(37);
         auth_data.extend_from_slice(&rp_id_hash);
         auth_data.push(flags);
@@ -604,6 +668,24 @@ enum ResolvedChoiceAction {
 struct RouterCancelHandle {
     cancelled: Arc<AtomicBool>,
     inner: Mutex<Option<Box<dyn WebAuthnCancelHandle>>>,
+}
+
+impl RouterCancelHandle {
+    fn set_inner(&self, h: Box<dyn WebAuthnCancelHandle>) {
+        if self.cancelled.load(Ordering::SeqCst) {
+            h.cancel();
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(h);
+        }
+        if self.cancelled.load(Ordering::SeqCst)
+            && let Ok(mut guard) = self.inner.lock()
+            && let Some(h) = guard.take()
+        {
+            h.cancel();
+        }
+    }
 }
 
 impl WebAuthnCancelHandle for RouterCancelHandle {
@@ -811,7 +893,6 @@ impl WebAuthnBackend for WebAuthnRouterBackend {
         let portal = self.portal.clone();
         let secret_store = self.secret_store.clone();
         let hid_backend = self.hid_backend.clone();
-        let hid_available = self.hid_available;
         let (choices, actions) = self.build_register_choices();
         let handle_ref = handle.clone();
 
@@ -851,42 +932,18 @@ impl WebAuthnBackend for WebAuthnRouterBackend {
                     let driver = SoftwarePasskeyDriver::new(secret_store);
                     let _ = done_tx.send(driver.create_passkey(&req));
                 }
-                ResolvedChoiceAction::Portal => {
-                    match portal.make_credential(timeout_ms, &req) {
-                        Ok(res) => {
-                            let _ = done_tx.send(Ok(res));
-                        }
-                        Err(err) if err.is_fallback_eligible() => {
-                            if secret_store.is_available() {
-                                let driver = SoftwarePasskeyDriver::new(secret_store);
-                                let _ = done_tx.send(driver.create_passkey(&req));
-                            } else if hid_available {
-                                match hid_backend.start_register(timeout_ms, req, status_tx, done_tx.clone())
-                                {
-                                    Ok(h) => {
-                                        if let Ok(mut g) = handle_ref.inner.lock() {
-                                            *g = Some(h);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = done_tx.send(Err(e));
-                                    }
-                                }
-                            } else {
-                                let _ = done_tx.send(Err(err.into_webauthn_error()));
-                            }
-                        }
-                        Err(err) => {
-                            let _ = done_tx.send(Err(err.into_webauthn_error()));
-                        }
+                ResolvedChoiceAction::Portal => match portal.make_credential(timeout_ms, &req) {
+                    Ok(res) => {
+                        let _ = done_tx.send(Ok(res));
                     }
-                }
+                    Err(err) => {
+                        let _ = done_tx.send(Err(err.into_webauthn_error()));
+                    }
+                },
                 ResolvedChoiceAction::Hid => {
                     match hid_backend.start_register(timeout_ms, req, status_tx, done_tx.clone()) {
                         Ok(h) => {
-                            if let Ok(mut g) = handle_ref.inner.lock() {
-                                *g = Some(h);
-                            }
+                            handle_ref.set_inner(h);
                         }
                         Err(e) => {
                             let _ = done_tx.send(Err(e));
@@ -918,7 +975,6 @@ impl WebAuthnBackend for WebAuthnRouterBackend {
         let portal = self.portal.clone();
         let secret_store = self.secret_store.clone();
         let hid_backend = self.hid_backend.clone();
-        let hid_available = self.hid_available;
         let (choices, actions) = self.build_sign_choices(&req);
         let handle_ref = handle.clone();
 
@@ -958,59 +1014,18 @@ impl WebAuthnBackend for WebAuthnRouterBackend {
                     let driver = SoftwarePasskeyDriver::new(secret_store);
                     let _ = done_tx.send(driver.sign_with_passkey(&req, credential_id));
                 }
-                ResolvedChoiceAction::Portal => {
-                    match portal.get_assertion(timeout_ms, &req) {
-                        Ok(res) => {
-                            let _ = done_tx.send(Ok(res));
-                        }
-                        Err(err) if err.is_fallback_eligible() => {
-                            // Automatic fallback: try matching Software Passkey if available, else Direct HID.
-                            let sw_match = if secret_store.is_available() {
-                                secret_store
-                                    .list_passkeys(&req.rp_id)
-                                    .ok()
-                                    .and_then(|list| {
-                                        list.into_iter().find(|pk| {
-                                            req.allow_credentials.is_empty()
-                                                || req
-                                                    .allow_credentials
-                                                    .iter()
-                                                    .any(|(id, _)| id.as_slice() == pk.credential_id.as_slice())
-                                        })
-                                    })
-                            } else {
-                                None
-                            };
-                            if let Some(pk) = sw_match {
-                                let driver = SoftwarePasskeyDriver::new(secret_store);
-                                let _ = done_tx.send(driver.sign_with_passkey(&req, &pk.credential_id));
-                            } else if hid_available {
-                                match hid_backend.start_sign(timeout_ms, req, status_tx, done_tx.clone())
-                                {
-                                    Ok(h) => {
-                                        if let Ok(mut g) = handle_ref.inner.lock() {
-                                            *g = Some(h);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = done_tx.send(Err(e));
-                                    }
-                                }
-                            } else {
-                                let _ = done_tx.send(Err(err.into_webauthn_error()));
-                            }
-                        }
-                        Err(err) => {
-                            let _ = done_tx.send(Err(err.into_webauthn_error()));
-                        }
+                ResolvedChoiceAction::Portal => match portal.get_assertion(timeout_ms, &req) {
+                    Ok(res) => {
+                        let _ = done_tx.send(Ok(res));
                     }
-                }
+                    Err(err) => {
+                        let _ = done_tx.send(Err(err.into_webauthn_error()));
+                    }
+                },
                 ResolvedChoiceAction::Hid => {
                     match hid_backend.start_sign(timeout_ms, req, status_tx, done_tx.clone()) {
                         Ok(h) => {
-                            if let Ok(mut g) = handle_ref.inner.lock() {
-                                *g = Some(h);
-                            }
+                            handle_ref.set_inner(h);
                         }
                         Err(e) => {
                             let _ = done_tx.send(Err(e));
@@ -1083,8 +1098,8 @@ mod tests {
 
         let expected_rp_hash: [u8; 32] = Sha256::digest(b"example.com").into();
         assert_eq!(&auth_data[0..32], &expected_rp_hash);
-        // Flags: UP|UV|BE|BS|AT = 0x5D
-        assert_eq!(auth_data[32], 0x5D);
+        // Flags: UP|BE|BS|AT = 0x59 (UV=0)
+        assert_eq!(auth_data[32], 0x59);
         // Zero AAGUID
         assert_eq!(&auth_data[37..53], &[0u8; 16]);
         let cred_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
@@ -1122,13 +1137,13 @@ mod tests {
             rp_id: "example.com".to_string(),
             origin: "https://example.com".to_string(),
             allow_credentials: vec![(att.credential_id.clone(), vec!["internal".to_string()])],
-            user_verification: Some("required".to_string()),
+            user_verification: Some("preferred".to_string()),
         };
 
         let assertion1 = driver
             .sign_with_passkey(&sign_req, &att.credential_id)
             .expect("sign 1");
-        assert_eq!(assertion1.authenticator_data[32], 0x1D);
+        assert_eq!(assertion1.authenticator_data[32], 0x19);
         assert_eq!(
             u32::from_be_bytes(assertion1.authenticator_data[33..37].try_into().unwrap()),
             1
@@ -1297,5 +1312,230 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("Timed out waiting for native ceremony completion");
+    }
+
+    #[test]
+    fn test_software_passkey_rejects_required_uv_and_enforces_allow_credentials() {
+        let store = Arc::new(InMemorySecretStore::new(true));
+        let driver = SoftwarePasskeyDriver::new(store.clone());
+
+        let required_reg = WebAuthnRegisterRequest {
+            client_data_hash: [0x11; 32],
+            rp_id: "example.com".to_string(),
+            rp_name: None,
+            origin: "https://example.com".to_string(),
+            user_id: vec![1, 2],
+            user_name: Some("alice".to_string()),
+            user_display_name: None,
+            pub_cred_params: vec![-7],
+            exclude_credentials: vec![],
+            user_verification: Some("required".to_string()),
+            resident_key: None,
+            require_resident_key: false,
+        };
+        let err = driver.create_passkey(&required_reg).unwrap_err();
+        assert_eq!(err.dom_name, "NotAllowedError");
+
+        // Create with UV="preferred"
+        let mut preferred_reg = required_reg;
+        preferred_reg.user_verification = Some("preferred".to_string());
+        let att = driver.create_passkey(&preferred_reg).expect("create passkey");
+
+        // Sign with UV="required" must be rejected
+        let required_sign = WebAuthnSignRequest {
+            client_data_hash: [0x22; 32],
+            rp_id: "example.com".to_string(),
+            origin: "https://example.com".to_string(),
+            allow_credentials: vec![(att.credential_id.clone(), vec![])],
+            user_verification: Some("required".to_string()),
+        };
+        let err = driver
+            .sign_with_passkey(&required_sign, &att.credential_id)
+            .unwrap_err();
+        assert_eq!(err.dom_name, "NotAllowedError");
+
+        // Sign with non-matching allowCredentials must be rejected
+        let disallowed_sign = WebAuthnSignRequest {
+            client_data_hash: [0x22; 32],
+            rp_id: "example.com".to_string(),
+            origin: "https://example.com".to_string(),
+            allow_credentials: vec![(vec![0xAA, 0xBB], vec![])],
+            user_verification: Some("preferred".to_string()),
+        };
+        let err = driver
+            .sign_with_passkey(&disallowed_sign, &att.credential_id)
+            .unwrap_err();
+        assert_eq!(err.dom_name, "NotAllowedError");
+    }
+
+    #[test]
+    fn test_portal_options_forward_credentials_params_selection_and_uv() {
+        let reg_req = WebAuthnRegisterRequest {
+            client_data_hash: [0x11; 32],
+            rp_id: "example.com".to_string(),
+            rp_name: Some("Example".to_string()),
+            origin: "https://example.com".to_string(),
+            user_id: vec![1, 2, 3],
+            user_name: Some("alice".to_string()),
+            user_display_name: None,
+            pub_cred_params: vec![-7, -257],
+            exclude_credentials: vec![(vec![9, 8, 7], vec!["usb".to_string()])],
+            user_verification: Some("required".to_string()),
+            resident_key: Some("preferred".to_string()),
+            require_resident_key: true,
+        };
+        let reg_opts = DbusPortalTransport::build_make_credential_options(5000, &reg_req);
+        assert!(reg_opts.contains_key("excludeCredentials"));
+        assert!(reg_opts.contains_key("pubKeyCredParams"));
+        assert!(reg_opts.contains_key("authenticatorSelection"));
+        assert!(reg_opts.contains_key("userVerification"));
+
+        let sign_req = WebAuthnSignRequest {
+            client_data_hash: [0x22; 32],
+            rp_id: "example.com".to_string(),
+            origin: "https://example.com".to_string(),
+            allow_credentials: vec![(vec![1, 2, 3], vec!["usb".to_string()])],
+            user_verification: Some("required".to_string()),
+        };
+        let sign_opts = DbusPortalTransport::build_get_assertion_options(5000, &sign_req);
+        assert!(sign_opts.contains_key("allowCredentials"));
+        assert!(sign_opts.contains_key("userVerification"));
+    }
+
+    #[test]
+    fn test_router_no_silent_cross_driver_fallback_after_portal_selection() {
+        struct FailingPortal;
+        impl PortalTransport for FailingPortal {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn make_credential(
+                &self,
+                _timeout_ms: u64,
+                _req: &WebAuthnRegisterRequest,
+            ) -> Result<WebAuthnAttestationResult, PortalError> {
+                Err(PortalError::Unavailable("portal down".into()))
+            }
+            fn get_assertion(
+                &self,
+                _timeout_ms: u64,
+                _req: &WebAuthnSignRequest,
+            ) -> Result<WebAuthnAssertionResult, PortalError> {
+                Err(PortalError::NotSupported("portal unsupported".into()))
+            }
+        }
+
+        struct PanicHid;
+        impl WebAuthnBackend for PanicHid {
+            fn start_register(
+                &self,
+                _timeout_ms: u64,
+                _req: WebAuthnRegisterRequest,
+                _status_tx: Sender<WebAuthnHardwareStatus>,
+                _done_tx: Sender<Result<WebAuthnAttestationResult, WebAuthnError>>,
+            ) -> Result<Box<dyn WebAuthnCancelHandle>, WebAuthnError> {
+                panic!("HID must not be invoked as silent fallback");
+            }
+            fn start_sign(
+                &self,
+                _timeout_ms: u64,
+                _req: WebAuthnSignRequest,
+                _status_tx: Sender<WebAuthnHardwareStatus>,
+                _done_tx: Sender<Result<WebAuthnAssertionResult, WebAuthnError>>,
+            ) -> Result<Box<dyn WebAuthnCancelHandle>, WebAuthnError> {
+                panic!("HID must not be invoked as silent fallback");
+            }
+        }
+
+        let store = Arc::new(InMemorySecretStore::new(true));
+        let router = WebAuthnRouterBackend::new(
+            Arc::new(FailingPortal),
+            store.clone(),
+            Arc::new(PanicHid),
+            true,
+        );
+
+        // Register: user chooses choice #1 (Portal); must fail without falling back to Software or HID
+        let (status_tx, status_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let _cancel = router
+            .start_register(
+                5000,
+                WebAuthnRegisterRequest {
+                    client_data_hash: [0x11; 32],
+                    rp_id: "example.com".to_string(),
+                    rp_name: None,
+                    origin: "https://example.com".to_string(),
+                    user_id: vec![1, 2],
+                    user_name: Some("alice".to_string()),
+                    user_display_name: None,
+                    pub_cred_params: vec![-7],
+                    exclude_credentials: vec![],
+                    user_verification: None,
+                    resident_key: None,
+                    require_resident_key: false,
+                },
+                status_tx,
+                done_tx,
+            )
+            .expect("start_register");
+
+        if let WebAuthnHardwareStatus::SelectionRequired { responder, .. } =
+            status_rx.recv().expect("selection prompt")
+        {
+            responder(Some(1)); // Portal is choice #1
+        } else {
+            panic!("Expected SelectionRequired");
+        }
+        let reg_res = done_rx.recv().expect("register result");
+        assert_eq!(reg_res.unwrap_err().dom_name, "NotSupportedError");
+        assert!(store.list_passkeys("example.com").unwrap().is_empty());
+
+        // Sign: user chooses Portal (choice #1 since no passkeys exist); must not fall back to HID
+        let (status_tx, status_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let _cancel = router
+            .start_sign(
+                5000,
+                WebAuthnSignRequest {
+                    client_data_hash: [0x22; 32],
+                    rp_id: "example.com".to_string(),
+                    origin: "https://example.com".to_string(),
+                    allow_credentials: vec![],
+                    user_verification: None,
+                },
+                status_tx,
+                done_tx,
+            )
+            .expect("start_sign");
+        if let WebAuthnHardwareStatus::SelectionRequired { responder, .. } =
+            status_rx.recv().expect("selection prompt")
+        {
+            responder(Some(1));
+        } else {
+            panic!("Expected SelectionRequired");
+        }
+        let sign_res = done_rx.recv().expect("sign result");
+        assert_eq!(sign_res.unwrap_err().dom_name, "NotSupportedError");
+    }
+
+    #[test]
+    fn test_router_cancel_handle_cancels_late_inner_handle() {
+        struct FlagCancel(Arc<AtomicBool>);
+        impl WebAuthnCancelHandle for FlagCancel {
+            fn cancel(&self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let handle = RouterCancelHandle {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            inner: Mutex::new(None),
+        };
+        handle.cancel();
+
+        let inner_cancelled = Arc::new(AtomicBool::new(false));
+        handle.set_inner(Box::new(FlagCancel(inner_cancelled.clone())));
+        assert!(inner_cancelled.load(Ordering::SeqCst));
     }
 }

@@ -4963,18 +4963,23 @@ dependencies = [
 name = "neoweb"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "arboard",
  "authenticator",
  "base64 0.22.1",
+ "cbc",
+ "cipher",
  "directories",
  "dpi",
  "euclid",
  "getrandom 0.2.17",
+ "hkdf",
  "http",
  "iced",
  "iced_aw",
  "image",
  "mlua",
+ "num-bigint",
  "p256",
  "percent-encoding",
  "publicsuffix",

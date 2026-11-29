@@ -778,6 +778,7 @@ struct CoordinatorState {
     tokens: HashMap<String, TabTokenBinding>,
     active_ceremony: Option<ActiveCeremony>,
     ceremonies: HashMap<String, CeremonyOutcome>,
+    ceremony_owners: HashMap<String, String>,
     last_cancel_at: Option<Instant>,
     ui_events: HashMap<String, Vec<WebAuthnUiEvent>>,
 }
@@ -800,6 +801,7 @@ impl WebAuthnCoordinator {
                 tokens: HashMap::new(),
                 active_ceremony: None,
                 ceremonies: HashMap::new(),
+                ceremony_owners: HashMap::new(),
                 last_cancel_at: None,
                 ui_events: HashMap::new(),
             })),
@@ -824,6 +826,14 @@ impl WebAuthnCoordinator {
         GLOBAL_COORDINATOR
             .get_or_init(|| Arc::new(Self::with_default_backend()))
             .clone()
+    }
+
+    pub fn has_active_modal(&self) -> bool {
+        self.state.lock().ok().is_some_and(|st| {
+            st.active_ceremony
+                .as_ref()
+                .is_some_and(|c| c.pin_dialog_id.is_some() || c.picker_dialog_id.is_some())
+        })
     }
 
     pub fn set_active_tab(&self, webview_id: Option<&str>) {
@@ -1098,7 +1108,7 @@ impl WebAuthnCoordinator {
 
         match path {
             RPC_START_PATH => self.handle_rpc_start(webview_id, &locked_origin, &decoded_json),
-            RPC_POLL_PATH => self.handle_rpc_poll(&decoded_json),
+            RPC_POLL_PATH => self.handle_rpc_poll(webview_id, &decoded_json),
             RPC_CANCEL_PATH => self.handle_rpc_cancel(webview_id, &decoded_json),
             _ => rpc_error(403, "NotAllowedError", "Forbidden WebAuthn RPC endpoint"),
         }
@@ -1278,10 +1288,11 @@ impl WebAuthnCoordinator {
         req: WebAuthnCeremonyRequest,
         client_data_json: &[u8],
     ) -> Result<String, WebAuthnError> {
+        let csprng_suffix = generate_csprng_token()?;
         let ceremony_id = format!(
             "wa-{}-{}",
             NEXT_CEREMONY_SEQ.fetch_add(1, Ordering::Relaxed),
-            generate_csprng_token().unwrap_or_else(|_| "fallback".to_string())
+            csprng_suffix
         );
 
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1308,6 +1319,8 @@ impl WebAuthnCoordinator {
             };
             st.ceremonies
                 .insert(ceremony_id.clone(), CeremonyOutcome::Pending);
+            st.ceremony_owners
+                .insert(ceremony_id.clone(), wv_id_owned.clone());
             st.active_ceremony = Some(ActiveCeremony {
                 ceremony_id: ceremony_id.clone(),
                 webview_id: wv_id_owned.clone(),
@@ -1547,16 +1560,18 @@ impl WebAuthnCoordinator {
             CeremonyOutcome::Pending => Some(WebAuthnCeremonyPoll::Pending),
             CeremonyOutcome::Resolved(cred) => {
                 st.ceremonies.remove(ceremony_id);
+                st.ceremony_owners.remove(ceremony_id);
                 Some(WebAuthnCeremonyPoll::Resolved(cred))
             }
             CeremonyOutcome::Rejected(err) => {
                 st.ceremonies.remove(ceremony_id);
+                st.ceremony_owners.remove(ceremony_id);
                 Some(WebAuthnCeremonyPoll::Rejected(err))
             }
         }
     }
 
-    fn handle_rpc_poll(&self, json_bytes: &[u8]) -> (u16, String) {
+    fn handle_rpc_poll(&self, webview_id: &str, json_bytes: &[u8]) -> (u16, String) {
         let req: RpcCeremonyIdPayload = match serde_json::from_slice(json_bytes) {
             Ok(r) => r,
             Err(_) => return rpc_error(400, "TypeError", "Invalid poll payload"),
@@ -1568,10 +1583,22 @@ impl WebAuthnCoordinator {
         let Some(outcome) = st.ceremonies.get(&req.ceremony_id).cloned() else {
             return rpc_error(404, "NotAllowedError", "Unknown ceremony_id");
         };
+        if st
+            .ceremony_owners
+            .get(&req.ceremony_id)
+            .is_some_and(|owner| owner != webview_id)
+        {
+            return rpc_error(
+                403,
+                "SecurityError",
+                "WebAuthn ceremony_id does not belong to this webview",
+            );
+        }
         match outcome {
             CeremonyOutcome::Pending => (200, json!({ "status": "pending" }).to_string()),
             CeremonyOutcome::Resolved(cred) => {
                 st.ceremonies.remove(&req.ceremony_id);
+                st.ceremony_owners.remove(&req.ceremony_id);
                 (
                     200,
                     json!({ "status": "resolved", "credential": cred }).to_string(),
@@ -1579,6 +1606,7 @@ impl WebAuthnCoordinator {
             }
             CeremonyOutcome::Rejected(err) => {
                 st.ceremonies.remove(&req.ceremony_id);
+                st.ceremony_owners.remove(&req.ceremony_id);
                 (
                     200,
                     json!({
@@ -1786,10 +1814,16 @@ pub fn build_webauthn_polyfill_script(token: &str) -> String {
   const atobFn = atob;
   const fetchFn = fetch;
   const HeadersCtor = Headers;
+  const fnCall = Function.prototype.call;
+  const callPrim = fnCall.bind(fnCall);
+  const headersSet = Headers.prototype.set;
+  const responseText = Response.prototype.text;
+  const textEncoderEncode = TextEncoder.prototype.encode;
+  const textEncoderInst = new TextEncoder();
   const setTimeoutFn = setTimeout;
   const clearTimeoutFn = clearTimeout;
   const fromCharCode = String.fromCharCode;
-  const encodeUtf8 = (str) => new TextEncoder().encode(str);
+  const encodeUtf8 = (str) => callPrim(textEncoderEncode, textEncoderInst, str);
 
   function makeErr(name, msg) {{
     try {{
@@ -1857,15 +1891,15 @@ pub fn build_webauthn_polyfill_script(token: &str) -> String {
 
   async function rpcCall(endpoint, payloadObj) {{
     const headers = new HeadersCtor();
-    headers.set("X-Neoweb-WebAuthn-Token", RPC_TOKEN);
-    headers.set("X-Neoweb-WebAuthn-Payload", encodePayloadHeader(payloadObj));
-    const resp = await fetchFn(endpoint, {{
-      method: "POST",
-      credentials: "omit",
-      cache: "no-store",
-      headers: headers
-    }});
-    const text = await resp.text();
+    callPrim(headersSet, headers, "X-Neoweb-WebAuthn-Token", RPC_TOKEN);
+    callPrim(headersSet, headers, "X-Neoweb-WebAuthn-Payload", encodePayloadHeader(payloadObj));
+    const fetchInit = objCreate(null);
+    fetchInit.method = "POST";
+    fetchInit.credentials = "omit";
+    fetchInit.cache = "no-store";
+    fetchInit.headers = headers;
+    const resp = await fetchFn(endpoint, fetchInit);
+    const text = await callPrim(responseText, resp);
     let data = null;
     try {{
       data = jsonParse(text);
@@ -2132,7 +2166,52 @@ mod tests {
         assert!(script.contains("window !== window.top"));
         assert!(script.contains("Object.defineProperty"));
         assert!(script.contains("Object.create(null)") || script.contains("objCreate(null)"));
+        assert!(script.contains("Headers.prototype.set"));
+        assert!(script.contains("Response.prototype.text"));
+        assert!(script.contains("TextEncoder.prototype.encode"));
+        assert!(script.contains("Function.prototype.call"));
         assert!(!script.contains("window.__neoweb_webauthn"));
+    }
+
+    #[test]
+    fn test_handle_rpc_poll_rejects_mismatched_webview_id_with_403() {
+        let coord = WebAuthnCoordinator::with_default_backend();
+        coord.set_active_tab(Some("tab-1"));
+        let tok1 = coord
+            .issue_token_for_url("tab-1", "https://example.com")
+            .unwrap();
+        let tok2 = coord
+            .issue_token_for_url("tab-2", "https://example.com")
+            .unwrap();
+
+        let start_payload = URL_SAFE_NO_PAD.encode(
+            br#"{"op":"get","challenge":"AQID","rpId":"example.com"}"#,
+        );
+        let (status, body) = coord.handle_rpc_request(
+            "tab-1",
+            RPC_START_PATH,
+            &Method::POST,
+            true,
+            Some("https://example.com"),
+            Some(&tok1),
+            Some(start_payload.as_bytes()),
+        );
+        assert_eq!(status, 200, "start_ceremony failed: {body}");
+        let start_json: Value = serde_json::from_str(&body).unwrap();
+        let ceremony_id = start_json["ceremony_id"].as_str().unwrap();
+
+        let poll_payload =
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"ceremonyId":"{ceremony_id}"}}"#).as_bytes());
+        let (poll_status, poll_body) = coord.handle_rpc_request(
+            "tab-2",
+            RPC_POLL_PATH,
+            &Method::POST,
+            true,
+            Some("https://example.com"),
+            Some(&tok2),
+            Some(poll_payload.as_bytes()),
+        );
+        assert_eq!(poll_status, 403, "Expected 403 for mismatched webview_id: {poll_body}");
     }
 }
 
